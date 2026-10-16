@@ -122,6 +122,12 @@ func (r *ConfluenceMathRenderer) writeFormula(writer util.BufWriter, equation []
 
 	width, height := capSize(rendered.Width, rendered.Height, r.Math.ImageMaxWidth)
 
+	// Confluence will not set an image inline in a table cell when it carries a
+	// width of its own, so an inline formula gives only its original size.
+	if !display {
+		width, height = "", ""
+	}
+
 	err = r.Stdlib.Templates.ExecuteTemplate(
 		writer,
 		"ac:image",
