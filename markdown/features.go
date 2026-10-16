@@ -95,6 +95,11 @@ var markdownFeatures = map[string]markdownFeature{
 					// link.
 					util.Prioritized(cparser.NewMathParser(), 99),
 				),
+				// Confluence sets an inline formula inline only inside a
+				// paragraph, so a table cell holding one is wrapped in one.
+				parser.WithASTTransformers(
+					util.Prioritized[parser.ASTTransformer](ctransformer.NewMathTableCellTransformer(), 110),
+				),
 			}
 		},
 		renderer: func(deps featureDeps) html.Extension {
