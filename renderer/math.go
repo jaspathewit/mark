@@ -122,9 +122,6 @@ func (r *ConfluenceMathRenderer) writeFormula(writer util.BufWriter, equation []
 
 	width, height := capSize(rendered.Width, rendered.Height, r.Math.ImageMaxWidth)
 	align := "center"
-	if !display {
-		align = ""
-	}
 
 	err = r.Stdlib.Templates.ExecuteTemplate(
 		writer,
