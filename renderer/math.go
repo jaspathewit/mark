@@ -124,8 +124,9 @@ func (r *ConfluenceMathRenderer) writeFormula(writer util.BufWriter, equation []
 
 	// Confluence will not set an image inline in a table cell when it carries a
 	// width of its own, so an inline formula gives only its original size.
+	align := "center"
 	if !display {
-		width, height = "", ""
+		width, height, align = "", "", ""
 	}
 
 	err = r.Stdlib.Templates.ExecuteTemplate(
@@ -144,8 +145,8 @@ func (r *ConfluenceMathRenderer) writeFormula(writer util.BufWriter, equation []
 			Url            string
 			Inline         bool
 		}{
-			"",
-			"",
+			align,
+			align,
 			rendered.Width,
 			rendered.Height,
 			width,
