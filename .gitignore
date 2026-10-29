@@ -1,4 +1,5 @@
 /mark
+/cmd/mark/mark
 /docker
 .idea/
 /mark.test
