@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	cmath "github.com/kovetskiy/mark/v16/math"
 	"github.com/kovetskiy/mark/v16/mermaid"
 
 	altsrc "github.com/urfave/cli-altsrc/v3"
@@ -263,7 +264,7 @@ var Flags = []cli.Flag{
 	&cli.StringFlag{
 		Name:    "math-format",
 		Value:   "png",
-		Usage:   "image a formula is published as with --features=math: png (rasterised through the same headless Chrome mermaid uses) or svg (vector and sharp at any zoom, where the instance displays an SVG attachment).",
+		Usage:   "how a formula is published with --features=math: png (rasterised through the same headless Chrome mermaid uses), svg (vector and sharp at any zoom, where the instance displays an SVG attachment), or macro (a formula becomes one of the LaTeX Math app's macros, typeset by the app: the block macro for a display formula and the inline one for a formula in a sentence, at the top level or in a list, a quote or an admonition, and an inline one in a table cell too; a formula in emphasis, a link or a heading is published as svg). macro needs --math-macro-app.",
 		Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_MATH_FORMAT"), altsrctoml.TOML("math-format", altsrc.NewStringPtrSourcer(&filename))),
 	},
 	&cli.FloatFlag{
@@ -271,6 +272,12 @@ var Flags = []cli.Flag{
 		Value:   2.0,
 		Usage:   "defines the scaling factor for PNG formula renderings; ignored when math-format is svg.",
 		Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_MATH_SCALE"), altsrctoml.TOML("math-scale", altsrc.NewStringPtrSourcer(&filename))),
+	},
+	&cli.StringFlag{
+		Name:    "math-macro-app",
+		Value:   "",
+		Usage:   "the installation of the LaTeX Math app that --math-format=macro publishes for, as \"<app-id>/<environment-id>\": the part of the macro's extension-key in front of \"/static/\", copied from the storage format of a page holding one.",
+		Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_MATH_MACRO_APP"), altsrctoml.TOML("math-macro-app", altsrc.NewStringPtrSourcer(&filename))),
 	},
 	&cli.StringFlag{
 		Name:      "include-path",
@@ -593,9 +600,13 @@ func CheckFlags(context context.Context, command *cli.Command) (context.Context,
 		switch mathFormat {
 		case "svg", "png":
 			// ok
+		case "macro":
+			if err := cmath.CheckMacroApp(strings.TrimSpace(command.String("math-macro-app"))); err != nil {
+				return context, fmt.Errorf("invalid value for --math-macro-app with --math-format=macro: %w", err)
+			}
 		default:
 			return context, fmt.Errorf(
-				"invalid value for --math-format: %q (expected: svg or png)",
+				"invalid value for --math-format: %q (expected: svg, png or macro)",
 				mathFormat,
 			)
 		}

@@ -16,10 +16,14 @@ type MarkConfig struct {
 	// D2BundleRemote allows a diagram to have mark fetch a URL it names and
 	// publish what comes back inside the drawing.
 	D2BundleRemote bool
-	// MathFormat is the image a formula is published as, "svg" or "png".
-	// MathScale multiplies the pixels of a PNG one, and is ignored for SVG.
+	// MathFormat is the image a formula is published as, "svg" or "png", or
+	// "macro" for the LaTeX Math app's macros. MathScale multiplies the
+	// pixels of a PNG one, and is ignored otherwise. MathMacroApp is the
+	// "<app-id>/<environment-id>" the macro is keyed by, and is needed by
+	// "macro" alone.
 	MathFormat    string
 	MathScale     float64
+	MathMacroApp  string
 	DropFirstH1   bool
 	StripNewlines bool
 	Features      []string

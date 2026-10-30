@@ -343,3 +343,17 @@ func TestImageAlignAcceptsWhatItDocuments(t *testing.T) {
 		})
 	}
 }
+
+// TestMathMacroNeedsItsApp covers the one format that cannot work on its own:
+// the macro is keyed by the installation of the app, and a page published
+// without it holds a macro Confluence has no app for.
+func TestMathMacroNeedsItsApp(t *testing.T) {
+	cmd := &cli.Command{Flags: Flags}
+	_, err := CheckFlags(mustParseArgs(t, cmd, "mark", "--math-format", "macro"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--math-macro-app")
+
+	cmd = &cli.Command{Flags: Flags}
+	_, err = CheckFlags(mustParseArgs(t, cmd, "mark", "--math-format", "macro", "--math-macro-app", "app-id/env-id"))
+	assert.NoError(t, err)
+}

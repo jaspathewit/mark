@@ -1764,6 +1764,42 @@ with more pixels in it for a display that can use them, because a formula
 rasterised 1:1 looks ragged beside the text it sits in. It has to be a finite
 number greater than 0.
 
+#### Using the LaTeX Math app
+
+If the [LaTeX Math](https://marketplace.atlassian.com/apps/1237512/latex-math-for-confluence)
+app is installed on your Confluence Cloud site, `--math-format=macro` publishes
+each formula as one of the app's macros instead of an image, and the app
+typesets it in the reader's browser. The LaTeX stays on the page as text, and
+nothing is uploaded.
+
+The macro is keyed by the installation of the app, which differs from site to
+site, so `--math-macro-app` (or `MARK_MATH_MACRO_APP`, or `math-macro-app` in
+the config file) has to name it. To find it, insert a *LaTeX Math Block* on any
+page, view its storage format, and copy the part of the `extension-key` in front
+of `/static/`:
+
+```xml
+<ac:adf-attribute key="extension-key">90117453-…/da350fb4-…/static/latex-math-block</ac:adf-attribute>
+```
+
+```bash
+mark --features=math --math-format=macro \
+  --math-macro-app=90117453-…/da350fb4-… -f document.md
+```
+
+A display formula on a line of its own becomes the *LaTeX Math Block* macro,
+and a formula in the run of a sentence the *LaTeX Math Inline* macro. Both are
+published at the top level of the page and inside list items, quotes and
+admonitions (a GitHub alert, a quote opening with `**Info:**` and the like, or
+an MkDocs `!!! note`); an inline formula in a table cell is too. A formula
+inside emphasis, a link or a heading is published as an SVG image instead, as
+with `--math-format=svg`. In a quote, write a display formula fenced, with `$$`
+on lines of their own; `> $$x$$` on one line is read as an inline formula.
+
+Every formula is still typeset once while publishing, so a broken one fails the
+run rather than reaching the page. A page published this way shows "unknown
+macro" wherever the app is not installed.
+
 #### Why an image
 
 Confluence has no math of its own, and the usual answer for a Markdown tool —
@@ -1990,8 +2026,9 @@ GLOBAL OPTIONS:
    --mermaid-engine string                        what mermaid diagrams are drawn by: chrome (the default, a headless browser running mermaid.js) or merman (experimental, a native reimplementation that needs no browser and must be installed separately). (default: "chrome") [$MARK_MERMAID_ENGINE]
    --mermaid-output string                        image a mermaid diagram is published as: png (rasterised, and scaled by --mermaid-scale) or svg (vector and sharp at any zoom, where the instance displays an SVG attachment). (default: "png") [$MARK_MERMAID_OUTPUT]
    --mermaid-bundle                               keep the diagram's own source inside the SVG published for it, in its <desc> element, so the drawing can be edited again from the attachment. Needs --mermaid-output=svg. [$MARK_MERMAID_BUNDLE]
-   --math-format string                           image a formula is published as with --features=math: png (rasterised through the same headless Chrome mermaid uses) or svg (vector and sharp at any zoom, where the instance displays an SVG attachment). (default: "png") [$MARK_MATH_FORMAT]
+   --math-format string                           how a formula is published with --features=math: png (rasterised through the same headless Chrome mermaid uses), svg (vector and sharp at any zoom, where the instance displays an SVG attachment), or macro (a formula becomes one of the LaTeX Math app's macros, typeset by the app: the block macro for a display formula and the inline one for a formula in a sentence, at the top level or in a list, a quote or an admonition, and an inline one in a table cell too; a formula in emphasis, a link or a heading is published as svg). macro needs --math-macro-app. (default: "png") [$MARK_MATH_FORMAT]
    --math-scale float                             defines the scaling factor for PNG formula renderings; ignored when math-format is svg. (default: 2) [$MARK_MATH_SCALE]
+   --math-macro-app string                        the installation of the LaTeX Math app that --math-format=macro publishes for, as "<app-id>/<environment-id>": the part of the macro's extension-key in front of "/static/", copied from the storage format of a page holding one. [$MARK_MATH_MACRO_APP]
    --include-path string                          Path for shared includes, used as a fallback if the include doesn't exist in the current directory. [$MARK_INCLUDE_PATH]
    --changes-only                                 Avoids re-uploading pages that haven't changed since the last run. [$MARK_CHANGES_ONLY]
    --output-format string                         how to report what the run did: "url" prints the address of each published page (the default), "json" prints one object describing the whole run, "github" prints GitHub Actions workflow commands so that failures appear against the file that caused them. (default: "url") [$MARK_OUTPUT_FORMAT]

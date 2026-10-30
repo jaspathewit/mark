@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	mathjax "github.com/d2lang/mathjax-go"
 	"github.com/kovetskiy/mark/v16/attachment"
@@ -35,6 +36,14 @@ const (
 	FormatSVG = "svg"
 	FormatPNG = "png"
 )
+
+// FormatMacro publishes a formula as one of the LaTeX Math app's macros rather
+// than as a picture -- the block macro for a display formula, the inline one
+// for a formula in a sentence -- and leaves the app to typeset it in the
+// reader's browser. It is not a format Process renders: a formula the macros
+// cannot carry, such as one inside emphasis or a heading, is published as
+// FormatSVG instead.
+const FormatMacro = "macro"
 
 // pixelsPerEx converts the ex units MathJax sizes its output in into the pixels
 // Confluence wants on an ac:image.
@@ -201,4 +210,21 @@ func rasterise(svg, width, height string, scale float64) ([]byte, error) {
 	}
 
 	return png, nil
+}
+
+// CheckMacroApp reports whether app names an installation of the LaTeX Math
+// app the way its macro key does: "<app-id>/<environment-id>", the part of the
+// extension-key in front of "/static/". Both are fixed for a site, but not
+// across sites, and are copied out of the storage format of a page that holds
+// one of the app's macros.
+func CheckMacroApp(app string) error {
+	ids := strings.Split(app, "/")
+	if len(ids) != 2 || ids[0] == "" || ids[1] == "" || strings.ContainsFunc(app, unicode.IsSpace) {
+		return fmt.Errorf(
+			"expected \"<app-id>/<environment-id>\" from the app's extension-key, got %q",
+			app,
+		)
+	}
+
+	return nil
 }

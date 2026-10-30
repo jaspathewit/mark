@@ -30,6 +30,7 @@ import (
 	"github.com/kovetskiy/mark/v16/includes"
 	"github.com/kovetskiy/mark/v16/manifest"
 	markmd "github.com/kovetskiy/mark/v16/markdown"
+	cmath "github.com/kovetskiy/mark/v16/math"
 	"github.com/kovetskiy/mark/v16/mermaid"
 	"github.com/kovetskiy/mark/v16/metadata"
 	"github.com/kovetskiy/mark/v16/page"
@@ -101,6 +102,7 @@ type Config struct {
 	D2BundleRemote   bool
 	MathFormat       string
 	MathScale        float64
+	MathMacroApp     string
 	Features         []string
 	ImageAlign       string
 	AttachReferenced bool
@@ -256,6 +258,12 @@ func (c Config) prepare() (page.LinkChecks, error) {
 			"invalid MathScale %v: expected a finite number greater than 0, or 0 for the default, with the math feature enabled",
 			c.MathScale,
 		)
+	}
+
+	if slices.Contains(c.Features, "math") && c.MathFormat == cmath.FormatMacro {
+		if err := cmath.CheckMacroApp(c.MathMacroApp); err != nil {
+			return page.LinkChecks{}, fmt.Errorf("invalid MathMacroApp: %w", err)
+		}
 	}
 
 	if c.CheckLinksWarnOnly && len(c.CheckLinks) == 0 {
@@ -1010,6 +1018,7 @@ func processFile(file string, api *confluence.API, config Config, std *stdlib.Li
 			D2BundleRemote:   config.D2BundleRemote,
 			MathFormat:       config.MathFormat,
 			MathScale:        config.MathScale,
+			MathMacroApp:     config.MathMacroApp,
 			DropFirstH1:      config.DropH1,
 			StripNewlines:    config.StripLinebreaks,
 			Features:         config.Features,
@@ -1339,6 +1348,7 @@ func processFile(file string, api *confluence.API, config Config, std *stdlib.Li
 		D2BundleRemote:   config.D2BundleRemote,
 		MathFormat:       config.MathFormat,
 		MathScale:        config.MathScale,
+		MathMacroApp:     config.MathMacroApp,
 		DropFirstH1:      config.DropH1,
 		StripNewlines:    config.StripLinebreaks,
 		Features:         config.Features,

@@ -203,3 +203,14 @@ func TestProcessRefusesWhatIsNotAScale(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckMacroApp covers what --math-macro-app accepts: the two ids in front
+// of "/static/" in the macro's extension-key, and nothing that would put a
+// different key on the page.
+func TestCheckMacroApp(t *testing.T) {
+	assert.NoError(t, CheckMacroApp("90117453-3cec-45bc-9ac2-5a6b76f0375b/da350fb4-aa69-4acb-8f14-b6eaa7d05c18"))
+
+	for _, app := range []string{"", "app-id", "app-id/", "/env-id", "app-id/env-id/static/latex-math-block", "app id/env-id"} {
+		assert.Error(t, CheckMacroApp(app), app)
+	}
+}

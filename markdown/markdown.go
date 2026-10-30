@@ -13,6 +13,7 @@ import (
 	"github.com/kovetskiy/mark/v16/attachment"
 	"github.com/kovetskiy/mark/v16/includes"
 	"github.com/kovetskiy/mark/v16/macro"
+	cmath "github.com/kovetskiy/mark/v16/math"
 	cparser "github.com/kovetskiy/mark/v16/parser"
 	crenderer "github.com/kovetskiy/mark/v16/renderer"
 	"github.com/kovetskiy/mark/v16/stdlib"
@@ -788,6 +789,12 @@ func (c *ConfluenceExtension) Extend(m goldmark.Markdown) {
 		m.Parser().AddOptions(parser.WithASTTransformers(
 			util.Prioritized(ctransformer.NewMathTableCellTransformer(), 110),
 		))
+
+		if c.MarkConfig.MathFormat == cmath.FormatMacro {
+			m.Parser().AddOptions(parser.WithASTTransformers(
+				util.Prioritized(ctransformer.NewMathDisplayParagraphTransformer(), 120),
+			))
+		}
 
 		m.Renderer().AddOptions(renderer.WithNodeRenderers(
 			util.Prioritized(crenderer.NewConfluenceMathRenderer(c.Stdlib, c, c.MarkConfig), 100),

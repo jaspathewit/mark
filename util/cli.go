@@ -144,6 +144,7 @@ func RunMark(ctx context.Context, cmd *cli.Command) error {
 		D2Scale:          cmd.Float("d2-scale"),
 		MathFormat:       cmd.String("math-format"),
 		MathScale:        cmd.Float("math-scale"),
+		MathMacroApp:     strings.TrimSpace(cmd.String("math-macro-app")),
 		Features:         cmd.StringSlice("features"),
 		ImageAlign:       cmd.String("image-align"),
 		AttachReferenced: cmd.Bool("attach-referenced"),

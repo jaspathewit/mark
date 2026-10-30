@@ -161,3 +161,19 @@ func TestD2ScaleIsOnlyCheckedWhereDiagramsAreDrawn(t *testing.T) {
 
 	require.NoError(t, Run(config))
 }
+
+// TestMathMacroAppIsCheckedBeforeAnythingIsPublished covers the public API for
+// the macro format: without the installation to key it by, the run is refused
+// before a page is touched rather than at the first display formula.
+func TestMathMacroAppIsCheckedBeforeAnythingIsPublished(t *testing.T) {
+	config := mermaidFixture(t)
+	config.Features = []string{"math"}
+	config.MathFormat = "macro"
+
+	err := Run(config)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "MathMacroApp")
+
+	config.MathMacroApp = "app-id/env-id"
+	require.NoError(t, Run(config))
+}
