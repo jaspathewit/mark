@@ -739,6 +739,43 @@ diagrams (see [Images in a diagram](#images-in-a-diagram)): a colour written as
 a CSS `url(...)`, which MathJax passes through into the drawing, is not
 fetched.
 
+### Publishing as the LaTeX Math app's macros
+
+If the instance has the
+[LaTeX Math for Confluence](https://marketplace.atlassian.com/apps/1237512/latex-math-for-confluence)
+app, `--math-macro-app` publishes formulas as its macros. The app typesets them
+in the reader's browser, so nothing is uploaded for them.
+
+```bash
+mark publish --features=math --math-macro-app="<app-id>/<environment-id>" -f document.md
+```
+
+The value names the installation the macros belong to: the part of the macro's
+`extension-key` in front of `/static/`. It is fixed for a site but differs
+between sites, so copy it from the storage format of a page that already holds
+one of the app's macros. It is also read from `MARK_MATH_MACRO_APP` and
+`math-macro-app` in the configuration file, and a value that is not two ids
+separated by one `/` is refused before anything is published.
+
+What a formula becomes:
+
+* a display formula becomes the app's block macro, and a lone `$$x$$` on a line
+  of its own is lifted out of its paragraph so that the macro is not set inside
+  a `<p>`
+
+* a formula in the run of a sentence becomes its inline macro
+
+Both are published at the top level of the page and inside list items, quotes
+and admonitions (a GitHub alert, a legacy `Info:` style quote or an MkDocs
+admonition), and an inline formula in a table cell is too. A formula inside
+emphasis, a link or a heading cannot be carried by the macros and is published
+as an image, in the format `--math-output` says.
+
+Every formula is still typeset once while publishing, so a broken one fails the
+run as it does for images. The local id of each macro is derived from the
+formula and its position, so republishing an unchanged page sends an unchanged
+body.
+
 ### Why an image
 
 Confluence has no math of its own, and the usual answer for a Markdown tool —

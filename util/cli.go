@@ -448,6 +448,7 @@ func renderingConfig(cmd *cli.Command) (mark.RenderingConfig, error) {
 		D2Layout:         cmd.String("d2-layout"),
 		MathOutput:       outputs["math-output"],
 		MathScale:        cmd.Float("math-scale"),
+		MathMacroApp:     strings.TrimSpace(cmd.String("math-macro-app")),
 		Features:         EnabledFeatures(cmd),
 		ImageAlign:       cmd.String("image-align"),
 		ImageMaxWidth:    cmd.Int("image-max-width"),

@@ -309,13 +309,15 @@ func TestCompileMarkdownMath(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		variant string
-		format  imageformat.Format
+		name     string
+		variant  string
+		format   imageformat.Format
+		macroApp string
 	}{
 		// The default, which needs the same browser mermaid does.
 		{name: "png", variant: "-png", format: ""},
 		{name: "svg", variant: "-svg", format: "svg"},
+		{name: "macro", variant: "-macro", format: "svg", macroApp: "app-id/env-id"},
 	}
 
 	for _, tt := range tests {
@@ -335,6 +337,7 @@ func TestCompileMarkdownMath(t *testing.T) {
 				D2Scale:         1.0,
 				MathScale:       2.0,
 				MathOutput:      tt.format,
+				MathMacroApp:    tt.macroApp,
 				DropH1:          false,
 				StripLinebreaks: false,
 				Browser:         markdown.TestBrowser,

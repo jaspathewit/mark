@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // NoFeatures is the feature name that switches every optional feature off.
@@ -57,6 +58,23 @@ func ImageAlign(align string) (string, bool) {
 // capped at: a number of pixels, or 0 for no limit.
 func IsImageMaxWidth(width int) bool {
 	return width >= 0
+}
+
+// MathMacroApp refuses a name for the LaTeX Math app that is not
+// "<app-id>/<environment-id>": the part of the app's macro extension-key in
+// front of "/static/". Both ids are fixed for a site but not across sites, and
+// are copied out of the storage format of a page that holds one of the app's
+// macros.
+func MathMacroApp(app string) error {
+	ids := strings.Split(app, "/")
+	if len(ids) != 2 || ids[0] == "" || ids[1] == "" || strings.ContainsFunc(app, unicode.IsSpace) {
+		return fmt.Errorf(
+			"expected \"<app-id>/<environment-id>\" from the app's extension-key, got %q",
+			app,
+		)
+	}
+
+	return nil
 }
 
 // Features refuses a list of feature names that says two things at once --
