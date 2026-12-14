@@ -245,10 +245,62 @@ func templates(ctx context.Context, users UserLookup) (*template.Template, error
 			`{{ if .Width }} ac:width="{{ .Width | xmlesc }}"{{ end }}`,
 			`{{ if .Height }} ac:height="{{ .Height | xmlesc }}"{{ end }}`,
 			`{{ if .Title }} ac:title="{{ .Title | xmlesc }}"{{ end }}`,
-			`{{ if .Alt }} ac:alt="{{ .Alt | xmlesc }}"{{ end }}>`,
+			`{{ if .Alt }} ac:alt="{{ .Alt | xmlesc }}"{{ end }}`,
+			`{{ if .Inline }} ac:inline="true"{{ end }}>`,
 			`{{ if .Attachment }}<ri:attachment ri:filename="{{ .Attachment | convertAttachment }}"/>{{ end }}`,
 			`{{ if .Url }}<ri:url ri:value="{{ .Url | xmlesc }}"/>{{ end }}`,
 			`</ac:image>`,
+		),
+
+		/* https://marketplace.atlassian.com/apps/1237512/latex-math-for-confluence */
+
+		// The block macro of the LaTeX Math app, as Confluence stores it. The
+		// app is built on Forge, whose macros are ADF extensions rather than
+		// ac:structured-macro, and the key names the app *and* the environment
+		// it is installed from -- .App is that "<app-id>/<environment-id>"
+		// pair. The editor also stores an embedded-macro-context naming the
+		// page, space and author, and an ac:adf-fallback copy of the node;
+		// Confluence renders the macro without either.
+		`ac:math:block`: text(
+			`<ac:adf-extension><ac:adf-node type="extension">`,
+			`<ac:adf-attribute key="extension-key">{{ .App | xmlesc }}/static/latex-math-block</ac:adf-attribute>`,
+			`<ac:adf-attribute key="extension-type">com.atlassian.ecosystem</ac:adf-attribute>`,
+			`<ac:adf-attribute key="parameters">`,
+			/**/ `<ac:adf-parameter key="local-id">{{ .LocalID | xmlesc }}</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="extension-id">ari:cloud:ecosystem::extension/{{ .App | xmlesc }}/static/latex-math-block</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="extension-title">LaTex Math Block</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="layout">extension</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="forge-environment">PRODUCTION</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="guest-params">`,
+			/**/ /**/ `<ac:adf-parameter key="body">{{ .Body | xmlesc }}</ac:adf-parameter>`,
+			/**/ /**/ `<ac:adf-parameter key="alignment">center</ac:adf-parameter>`,
+			/**/ `</ac:adf-parameter>`,
+			`</ac:adf-attribute>`,
+			`<ac:adf-attribute key="text">LaTex Math Block</ac:adf-attribute>`,
+			`<ac:adf-attribute key="layout">default</ac:adf-attribute>`,
+			`<ac:adf-attribute key="local-id">{{ .LocalID | xmlesc }}</ac:adf-attribute>`,
+			`</ac:adf-node></ac:adf-extension>`,
+		),
+
+		`ac:math:inline`: text(
+			`<ac:adf-extension><ac:adf-node type="inline-extension">`,
+			`<ac:adf-attribute key="extension-key">{{ .App | xmlesc }}/static/latex-math-inline</ac:adf-attribute>`,
+			`<ac:adf-attribute key="extension-type">com.atlassian.ecosystem</ac:adf-attribute>`,
+			`<ac:adf-attribute key="parameters">`,
+			/**/ `<ac:adf-parameter key="local-id">{{ .LocalID | xmlesc }}</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="extension-id">ari:cloud:ecosystem::extension/{{ .App | xmlesc }}/static/latex-math-inline</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="extension-title">LaTex Math Inline</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="layout">inlineExtension</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="forge-environment">PRODUCTION</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="render">native</ac:adf-parameter>`,
+			/**/ `<ac:adf-parameter key="guest-params">`,
+			/**/ /**/ `<ac:adf-parameter key="body">{{ .Body | xmlesc }}</ac:adf-parameter>`,
+			/**/ /**/ `<ac:adf-parameter key="alignment">center</ac:adf-parameter>`,
+			/**/ `</ac:adf-parameter>`,
+			`</ac:adf-attribute>`,
+			`<ac:adf-attribute key="text">LaTex Math Inline</ac:adf-attribute>`,
+			`<ac:adf-attribute key="local-id">{{ .LocalID | xmlesc }}</ac:adf-attribute>`,
+			`</ac:adf-node></ac:adf-extension>`,
 		),
 
 		/* https://confluence.atlassian.com/doc/widget-connector-macro-171180449.html#WidgetConnectorMacro-YouTube */

@@ -95,6 +95,11 @@ var markdownFeatures = map[string]markdownFeature{
 					// link.
 					util.Prioritized(cparser.NewMathParser(), 99),
 				),
+				// Confluence sets an inline formula inline only inside a
+				// paragraph, so a table cell holding one is wrapped in one.
+				parser.WithASTTransformers(
+					util.Prioritized[parser.ASTTransformer](ctransformer.NewMathTableCellTransformer(), 110),
+				),
 			}
 		},
 		renderer: func(deps featureDeps) html.Extension {
@@ -163,6 +168,19 @@ func featureParserOptions(enabled []string, cfg *parser.Config) []parser.Option 
 	}
 
 	return opts
+}
+
+// mathMacroParserOptions is what publishing formulas as the LaTeX Math app's
+// macros adds to the math feature's parser: nothing unless the feature is
+// enabled and o names the app. After the table cell transformer at 110.
+func mathMacroParserOptions(o Options) []parser.Option {
+	if o.MathMacroApp == "" || !slices.Contains(o.Features, "math") {
+		return nil
+	}
+
+	return []parser.Option{parser.WithASTTransformers(
+		util.Prioritized[parser.ASTTransformer](ctransformer.NewMathDisplayParagraphTransformer(), 120),
+	)}
 }
 
 // featureRenderers is the renderers of the features that enabled switches on.
