@@ -1,12 +1,12 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,10 +32,10 @@ func writeMacroIncludingFragment(t *testing.T, fragment string) (dir string, doc
 func compileInDir(t *testing.T, dir string, doc string) string {
 	t.Helper()
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte(doc), std, filepath.Join(dir, "doc.md"), types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(doc), std, filepath.Join(dir, "doc.md"), Options{})
 	require.NoError(t, err)
 
 	return out

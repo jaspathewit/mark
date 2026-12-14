@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"strings"
 
-	"github.com/yuin/goldmark/ast"
+	"github.com/kovetskiy/mark/v17/stdlib"
+	"github.com/yuin/goldmark/v2/ast"
 	"golang.org/x/net/html"
 )
 
@@ -122,7 +123,7 @@ func rewriteDetails(raw []byte) ([]byte, bool) {
 			if ok {
 				if title != "" {
 					buf.WriteString(`<ac:parameter ac:name="title">`)
-					buf.WriteString(html.EscapeString(title))
+					buf.WriteString(stdlib.XMLEscape(title))
 					buf.WriteString(`</ac:parameter>`)
 				}
 				if leadingWhitespace(toks, i+1, start) {
@@ -223,7 +224,7 @@ func coalesceInlineDetails(node ast.Node, raw []byte, source []byte) ([]byte, []
 	var folded []ast.Node
 	for sib := node.NextSibling(); sib != nil; sib = sib.NextSibling() {
 		switch sib.(type) {
-		case *ast.RawHTML, *ast.Text, *ast.String:
+		case *ast.RawHTML, *ast.Text, *String:
 		default:
 			return raw, nil
 		}
@@ -232,10 +233,16 @@ func coalesceInlineDetails(node ast.Node, raw []byte, source []byte) ([]byte, []
 		}
 
 		sibRaw := ExtractNodeRawContent(sib, source)
+		markup := isMarkup(sib)
+		if !markup {
+			// Text joins the fragment as the page will show it, so a tag the
+			// author escaped is not read as one.
+			sibRaw = []byte(stdlib.XMLEscape(string(DecodeMarkdown(sibRaw))))
+		}
 		combined = append(combined, sibRaw...)
 		folded = append(folded, sib)
 
-		if bytes.Contains(bytes.ToLower(sibRaw), []byte("</summary")) {
+		if markup && bytes.Contains(bytes.ToLower(sibRaw), []byte("</summary")) {
 			return combined, folded
 		}
 		// A summary is a short leading element; give up rather than swallow the
@@ -245,4 +252,18 @@ func coalesceInlineDetails(node ast.Node, raw []byte, source []byte) ([]byte, []
 		}
 	}
 	return raw, nil
+}
+
+// isMarkup reports whether node holds markup an author wrote as such, rather
+// than text: an escaped "<details>" is text, with its backslash still in its
+// bytes.
+func isMarkup(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.HTMLBlock, *ast.RawHTML:
+		return true
+	case *String:
+		return n.Code
+	default:
+		return false
+	}
 }

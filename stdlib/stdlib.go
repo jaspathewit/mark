@@ -1,26 +1,40 @@
 package stdlib
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"text/template"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
 )
 
 type Lib struct {
 	Templates *template.Template
 }
 
-func New(api *confluence.API) (*Lib, error) {
+// UserLookup resolves a user name for the "user" template func.
+// *confluence.API implements it.
+//
+// The user is handed to the templates as it is, so a template reads whichever
+// fields it needs: the built-in ones read AccountID and UserKey. A nil user is
+// nobody.
+type UserLookup interface {
+	LookupUser(ctx context.Context, name string) (*confluence.User, error)
+}
+
+// New builds the standard library. The "user" template func resolves names
+// through users, with ctx for its requests; users may be nil, and then it
+// cannot.
+func New(ctx context.Context, users UserLookup) (*Lib, error) {
 	var (
 		lib Lib
 		err error
 	)
 
-	lib.Templates, err = templates(api)
+	lib.Templates, err = templates(ctx, users)
 	if err != nil {
 		return nil, err
 	}
@@ -28,7 +42,7 @@ func New(api *confluence.API) (*Lib, error) {
 	return &lib, nil
 }
 
-func templates(api *confluence.API) (*template.Template, error) {
+func templates(ctx context.Context, users UserLookup) (*template.Template, error) {
 	text := func(line ...string) string {
 		return strings.Join(line, ``)
 	}
@@ -36,12 +50,13 @@ func templates(api *confluence.API) (*template.Template, error) {
 	templates := template.New(`stdlib`).Funcs(
 		template.FuncMap{
 			"user": func(name string) *confluence.User {
-				if api == nil {
+				if users == nil {
 					return nil
 				}
-				user, err := api.GetUserByName(name)
+				user, err := users.LookupUser(ctx, name)
 				if err != nil {
-					log.Error().Err(err).Send()
+					logctx.From(ctx).Error().Err(err).Str("user", name).Msg("unable to look up user")
+					return nil
 				}
 
 				return user
@@ -56,7 +71,7 @@ func templates(api *confluence.API) (*template.Template, error) {
 			// diagram title (```d2 title My "x" Diagram) otherwise closed the
 			// attribute early and produced malformed XML.
 			"convertAttachment": func(data string) string {
-				return XMLEscape(attachment.FlattenFilename(data))
+				return XMLEscape(attachment.UploadName(data))
 			},
 			// Takes any so that a template may pipe a parameter with a
 			// non-string default through it. A bool or a number reaching

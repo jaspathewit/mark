@@ -1,224 +1,108 @@
-package mark
+// Package markdown compiles Markdown to Confluence storage format.
+package markdown
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"text/template"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/includes"
-	"github.com/kovetskiy/mark/v16/macro"
-	cparser "github.com/kovetskiy/mark/v16/parser"
-	crenderer "github.com/kovetskiy/mark/v16/renderer"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	ctransformer "github.com/kovetskiy/mark/v16/transformer"
-	"github.com/kovetskiy/mark/v16/types"
-	"github.com/kovetskiy/mark/v16/vfs"
-	"github.com/rs/zerolog/log"
-	"github.com/yuin/goldmark"
-	emoji "github.com/yuin/goldmark-emoji"
-
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/util"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/includes"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/syntax"
+	"github.com/kovetskiy/mark/v17/macro"
+	cparser "github.com/kovetskiy/mark/v17/parser"
+	crenderer "github.com/kovetskiy/mark/v17/renderer"
+	"github.com/kovetskiy/mark/v17/report"
+	"github.com/kovetskiy/mark/v17/stdlib"
+	ctransformer "github.com/kovetskiy/mark/v17/transformer"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/renderer/html"
+	"github.com/yuin/goldmark/v2/util"
 )
 
-// ConfluenceLegacyExtension is the original goldmark extension without GitHub Alerts support
-// This extension is preserved for backward compatibility and testing purposes
-type ConfluenceLegacyExtension struct {
-	html.Config
-	Stdlib      *stdlib.Lib
-	Path        string
-	MarkConfig  types.MarkConfig
-	Attachments []attachment.Attachment
-}
-
-// NewConfluenceLegacyExtension creates a new instance of the ConfluenceLegacyExtension.
-func NewConfluenceLegacyExtension(stdlib *stdlib.Lib, path string, cfg types.MarkConfig) *ConfluenceLegacyExtension {
-	return &ConfluenceLegacyExtension{
-		Config:      html.NewConfig(),
-		Stdlib:      stdlib,
-		Path:        path,
-		MarkConfig:  cfg,
-		Attachments: []attachment.Attachment{},
-	}
-}
-
-func (c *ConfluenceLegacyExtension) Attach(a attachment.Attachment) {
-	c.Attachments = append(c.Attachments, a)
-}
-
-func (c *ConfluenceLegacyExtension) Extend(m goldmark.Markdown) {
-
-	m.Renderer().AddOptions(renderer.WithNodeRenderers(
-		util.Prioritized(crenderer.NewConfluenceTextRenderer(c.MarkConfig.StripNewlines), 100),
-		util.Prioritized(crenderer.NewConfluenceBlockQuoteRenderer(), 100),
-		util.Prioritized(crenderer.NewConfluenceCodeBlockRenderer(c.Stdlib), 100),
-		util.Prioritized(crenderer.NewConfluenceFencedCodeBlockRenderer(c.Stdlib, c, c.MarkConfig, c.Path), 100),
-		util.Prioritized(crenderer.NewConfluenceHTMLBlockRenderer(c.Stdlib, c, c.Path, c.MarkConfig.ImageAlign), 100),
-		util.Prioritized(crenderer.NewConfluenceHeadingRenderer(c.Stdlib, c.MarkConfig.DropFirstH1), 100),
-		util.Prioritized(crenderer.NewConfluenceImageRenderer(c.Stdlib, c, c.Path, c.MarkConfig.ImageAlign), 100),
-		util.Prioritized(crenderer.NewConfluenceParagraphRenderer(), 100),
-		util.Prioritized(crenderer.NewConfluenceLinkRenderer(c.Stdlib, c, c.Path, c.MarkConfig.AttachReferenced), 100),
-		util.Prioritized(crenderer.NewConfluenceTaskListRenderer(), 100),
-		util.Prioritized(crenderer.NewConfluenceDefinitionListRenderer(), 100),
-	))
-
-	// <details> reaches here only because the document wrote the tag, and the
-	// storage format has no way to carry it, so leaving it alone publishes
-	// markup Confluence discards or rejects. There is nothing to opt into.
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(ctransformer.NewDetailsTransformer(), 110),
-	))
-
-	if slices.Contains(c.MarkConfig.Features, "emoji") {
-		m.Parser().AddOptions(parser.WithInlineParsers(
-			// The priority goldmark-emoji's own extension gives this parser.
-			// Nothing else in the set triggers on ':'.
-			util.Prioritized(emoji.NewParser(), 999),
-		))
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			// Only the parser is taken from goldmark-emoji, so the renderer it
-			// registers at 200 is not in play; 100 is what the rest of this
-			// file uses.
-			util.Prioritized(crenderer.NewConfluenceEmojiRenderer(c.Stdlib), 100),
-		))
+// rendererOptions collects the options of each renderer in turn, the later
+// ones replacing the earlier for any node kind both name. An extension cannot
+// hand html.New further extensions to run, so this is how one extension
+// carries several renderers.
+func rendererOptions(cfg *html.Config, renderers []html.Extension) []html.Option {
+	var opts []html.Option
+	for _, r := range renderers {
+		opts = append(opts, r.RendererOptions(cfg)...)
 	}
 
-	// goldmark's footnote extension is always on, so `[^1]` is always parsed.
-	// The only question is what renders it, and the alternative is the HTML
-	// that extension emits -- ids and fragment links, neither of which survives
-	// a Confluence page.
-	m.Renderer().AddOptions(renderer.WithNodeRenderers(
-		// Below the 500 goldmark's own footnote extension registers at.
-		// Node renderers are registered from the highest priority number
-		// down, and each registration overwrites the last, so the *smaller*
-		// number is the one that ends up rendering the node.
-		util.Prioritized(crenderer.NewConfluenceFootnoteRenderer(c.Stdlib), 100),
-	))
+	return opts
+}
 
-	if slices.Contains(c.MarkConfig.Features, "mkdocsadmonitions") {
-		m.Parser().AddOptions(
-			parser.WithBlockParsers(
-				util.Prioritized(cparser.NewAdmonitionParser(), 100),
+// markdownExtension is what goldmark is given to compile with.
+type markdownExtension interface {
+	parser.Extension
+	html.Extension
+}
+
+// compileMarkdownWithExtension builds the goldmark converter around ext and
+// renders markdown with it, returning the page and the tree it was rendered
+// from.
+func compileMarkdownWithExtension(ctx context.Context, markdown []byte, ext markdownExtension, logMessage string) (string, ast.Node, error) {
+	logctx.From(ctx).Trace().Msgf(logMessage, string(markdown))
+
+	p := parser.New(append(
+		[]parser.Option{
+			parser.WithExtensions(
+				extension.NewFootnoteParser(),
+				extension.NewDefinitionListParser(),
+				extension.NewTableParser(),
+				ext,
+				extension.NewLinkifyParser(),
+				extension.NewStrikethroughParser(),
+				extension.NewTaskListItemParser(),
 			),
-		)
+			parser.WithInlineParsers(cparser.LinkifyInEmphasis()),
+		},
+		// Lets an author name a heading's anchor themselves, with the
+		// {#custom-id} syntax every other Markdown tool understands, and
+		// generates the rest. page.headingIDs parses with the same options,
+		// so that a link from another document finds the id given here.
+		syntax.HeadingOptions()...,
+	)...)
 
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceMkDocsAdmonitionRenderer(), 100),
-		))
-	}
-
-	if slices.Contains(c.MarkConfig.Features, "date") {
-		m.Parser().AddOptions(
-			parser.WithInlineParsers(
-				util.Prioritized(cparser.NewDateParser(), 99),
-			),
-		)
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceDateRenderer(), 100),
-		))
-	}
-
-	if slices.Contains(c.MarkConfig.Features, "mention") {
-		m.Parser().AddOptions(
-			parser.WithInlineParsers(
-				util.Prioritized(cparser.NewMentionParser(), 99),
-			),
-		)
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceMentionRenderer(c.Stdlib), 100),
-		))
-	}
-
-	if slices.Contains(c.MarkConfig.Features, "inline-link-card") {
-		m.Parser().AddOptions(parser.WithASTTransformers(
-			util.Prioritized(ctransformer.NewAutoLinkTransformer(), 110),
-		))
-	}
-
-	// Close the void elements and repair the comments an author may have
-	// written by hand, which Markdown allows and storage format does not.
-	// After everything at 110 that owns raw HTML of its own, so that this only
-	// sees what those transformers left behind.
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(ctransformer.NewXMLWellFormedTransformer(), 120),
-	))
-
-	m.Parser().AddOptions(parser.WithInlineParsers(
-		// Must be registered with a higher priority than goldmark's linkParser to make sure goldmark doesn't parse
-		// the <ac:*/> tags.
-		util.Prioritized(cparser.NewConfluenceTagParser(), 199),
-	))
-}
-
-// compileMarkdownWithExtension is a shared helper to eliminate code duplication
-// between different compilation approaches
-func compileMarkdownWithExtension(markdown []byte, ext goldmark.Extender, logMessage string) (string, error) {
-	log.Trace().Msgf(logMessage, string(markdown))
-
-	converter := goldmark.New(
-		goldmark.WithExtensions(
-			extension.Footnote,
-			extension.DefinitionList,
-			// GFM's members are listed one by one rather than through
-			// extension.GFM, which bundles its own default-configured Table.
-			// Registering Table twice put two cell renderers at the same
-			// priority 500, and goldmark sorts renderers with sort.Slice, which
-			// is not stable -- so which alignment method survived was decided by
-			// nothing at all. Alignment came out as ac:align attributes or as
-			// style="text-align:..." depending on the sort.
-			extension.NewTable(
+	r := html.New(
+		html.WithUnsafe(),
+		html.WithXHTML(),
+		html.WithExtensions(
+			// Alignment goes out as style="text-align:...", which Confluence
+			// keeps, rather than as an align attribute.
+			extension.NewTableHTMLRenderer(
 				extension.WithTableCellAlignMethod(extension.TableCellAlignStyle),
 			),
+			extension.NewStrikethroughHTMLRenderer(),
+			// Last, so that its renderers are the ones that stay registered.
+			// goldmark's own definition list, task list and footnote
+			// renderers are left out: these replace every node kind they
+			// render, and the task list one would replace the paragraph
+			// renderer too.
 			ext,
-			extension.Linkify,
-			extension.Strikethrough,
-			extension.TaskList,
 		),
-		goldmark.WithParserOptions(
-			parser.WithAutoHeadingID(),
-			// Lets an author name a heading's anchor themselves, with the
-			// {#custom-id} syntax every other Markdown tool understands.
-			// Without it the braces are not ignored but taken as heading text:
-			// they render visibly in the title and are folded into the
-			// generated id, so "## Title {#custom-id}" becomes a heading called
-			// "Title {#custom-id}" with the id "Title-custom-id".
-			//
-			// goldmark parses attributes on every block element, but each
-			// renderer emits them through its own filter -- HeadingAttributeFilter,
-			// ParagraphAttributeFilter and so on -- so nothing but headings is
-			// affected in practice.
-			parser.WithAttribute(),
-		),
-		goldmark.WithRendererOptions(
-			html.WithUnsafe(),
-			html.WithXHTML(),
-		))
+	)
 
-	ctx := parser.NewContext(parser.WithIDs(cparser.NewConfluenceIDs()))
+	doc := p.Parse(markdown)
 
 	var buf bytes.Buffer
-	err := converter.Convert(markdown, &buf, parser.WithContext(ctx))
-
-	if err != nil {
-		return "", err
+	if err := r.Render(&buf, markdown, doc); err != nil {
+		return "", nil, err
 	}
 
 	html := buf.Bytes()
-	log.Trace().Msgf("rendered markdown to html:\n%s", string(html))
+	logctx.From(ctx).Trace().Msgf("rendered markdown to html:\n%s", string(html))
 
-	return string(html), nil
+	return string(html), doc, nil
 }
 
 // pageTemplates is the template set one page's includes and macros are
@@ -272,28 +156,29 @@ const maxIncludePasses = 10
 // Draining them here means the AST never sees a directive, which is what
 // invariant 3 in AGENTS.md says should be true.
 func expandDirectives(
+	ctx context.Context,
 	path string,
-	cfg types.MarkConfig,
+	opts Options,
 	markdown []byte,
 	tmpl *template.Template,
 ) (*template.Template, []byte, []string, error) {
 	var attachments []string
 
-	resolve := macroFileName(filepath.Dir(path))
+	resolve := macroFileName(opts.Root, filepath.Dir(path))
 
 	for pass := 0; pass < maxIncludePasses; pass++ {
 		before := markdown
 
 		var err error
 
-		tmpl, markdown, err = expandIncludes(path, cfg.IncludePath, markdown, tmpl)
+		tmpl, markdown, err = expandIncludes(ctx, path, opts, markdown, tmpl)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 
 		var macros []macro.Macro
 
-		macros, markdown, err = macro.ExtractMacros(filepath.Dir(path), cfg.IncludePath, markdown, tmpl)
+		macros, markdown, err = macro.ExtractMacrosInContext(ctx, opts.Root, filepath.Dir(path), opts.IncludePath, markdown, tmpl)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("unable to extract macros: %w", err)
 		}
@@ -337,14 +222,14 @@ func expandDirectives(
 // handed on, for the upload to refuse, only when it is the destination itself
 // and nothing inside the project answered; a title that reaches outside is just
 // a title.
-func macroFileName(base string) func(string) (string, bool) {
+func macroFileName(root attachment.Root, base string) func(string) (string, bool) {
 	return func(value string) (string, bool) {
-		return readMacroFileName(base, value)
+		return readMacroFileName(root, base, value)
 	}
 }
 
 // readMacroFileName is macroFileName for one value.
-func readMacroFileName(base, name string) (string, bool) {
+func readMacroFileName(root attachment.Root, base, name string) (string, bool) {
 	destinations := []string{name}
 	if match := imageTitle.FindStringSubmatch(name); match != nil {
 		destinations = []string{match[1], name}
@@ -362,7 +247,7 @@ func readMacroFileName(base, name string) (string, bool) {
 				continue
 			}
 
-			if attachment.CheckReadable(base, candidate) != nil {
+			if root.CheckReadable(base, candidate) != nil {
 				if i == 0 && outside == "" {
 					outside = candidate
 				}
@@ -370,7 +255,7 @@ func readMacroFileName(base, name string) (string, bool) {
 				continue
 			}
 
-			if info, err := os.Stat(filepath.Join(base, candidate)); err == nil && !info.IsDir() {
+			if info, err := root.Stat(filepath.Join(base, candidate)); err == nil && !info.IsDir() {
 				return candidate, true
 			}
 		}
@@ -444,29 +329,30 @@ var imageTitle = regexp.MustCompile(
 // gets here. A file the page declared is skipped, and counted as used by the
 // lookup. A file that is not there is only warned about, as it may already be on
 // the page; one outside the project fails, as it does anywhere else.
-func attachMacroFiles(path string, cfg types.MarkConfig, names []string) ([]attachment.Attachment, error) {
+func attachMacroFiles(path string, opts Options, names []string) ([]attachment.Attachment, error) {
 	var attached []attachment.Attachment
 
 	for _, name := range names {
-		if cfg.ResolveAttachment != nil && cfg.ResolveAttachment(name) != "" {
+		if opts.ResolveAttachment != nil && opts.ResolveAttachment(name) != "" {
 			continue
 		}
 
 		// "\/etc/passwd" is written as a file but reads as a rooted path, which
 		// must never be joined onto the document's directory to be looked for.
 		if !crenderer.NamesBesideDocument(name) {
-			log.Warn().Msgf("macro attachment %q is not uploaded: it does not name a file beside the document", name)
+			opts.Warnings.Add(report.WarningAttachment,
+				"macro attachment %q is not uploaded: it does not name a file beside the document", name)
 
 			continue
 		}
 
-		file, err := attachment.ResolveLocalAttachment(vfs.LocalOS, filepath.Dir(path), name)
+		file, err := attachment.ResolveLocalAttachment(opts.Root, filepath.Dir(path), name)
 		if errors.Is(err, attachment.ErrOutsideProject) {
 			return nil, fmt.Errorf("unable to attach %q named by a macro: %w", name, err)
 		}
 
 		if err != nil {
-			log.Warn().Err(err).Msgf("macro attachment %q is not uploaded", name)
+			opts.Warnings.Add(report.WarningAttachment, "macro attachment %q is not uploaded: %v", name, err)
 
 			continue
 		}
@@ -478,10 +364,11 @@ func attachMacroFiles(path string, cfg types.MarkConfig, names []string) ([]atta
 }
 
 // expandIncludes runs include expansion over the document until it settles,
-// which is what both compile paths need before goldmark ever sees the bytes.
+// which has to happen before goldmark ever sees the bytes.
 func expandIncludes(
+	ctx context.Context,
 	path string,
-	includePath string,
+	opts Options,
 	markdown []byte,
 	tmpl *template.Template,
 ) (*template.Template, []byte, error) {
@@ -489,11 +376,15 @@ func expandIncludes(
 		var recurse bool
 		var err error
 
-		tmpl, markdown, recurse, err = includes.ProcessIncludes(
+		tmpl, markdown, recurse, err = includes.ProcessIncludesInContext(
+			ctx,
+			opts.Root,
 			filepath.Dir(path),
-			includePath,
+			opts.IncludePath,
 			markdown,
 			tmpl,
+			nil,
+			opts.Warnings,
 		)
 		if err != nil {
 			return nil, nil, fmt.Errorf("unable to process includes: %w", err)
@@ -506,7 +397,17 @@ func expandIncludes(
 	return nil, nil, fmt.Errorf("include expansion did not settle after %d passes over %q", maxIncludePasses, path)
 }
 
-func CompileMarkdown(markdown []byte, stdlib *stdlib.Lib, path string, cfg types.MarkConfig) (string, []attachment.Attachment, error) {
+// CompileMarkdown compiles a document to Confluence storage format, and
+// returns the attachments its diagrams and formulas were drawn as. ctx bounds
+// the drawing of those diagrams and formulas.
+// opts.Browser and opts.Mermaid are supplied, and closed, by whoever creates
+// opts; left nil, compiling fails at the first mermaid diagram, or d2 diagram
+// or formula published as PNG.
+func CompileMarkdown(ctx context.Context, markdown []byte, stdlib *stdlib.Lib, path string, opts Options) (string, []attachment.Attachment, error) {
+	if opts.Warnings == nil {
+		opts.Warnings = report.NewWarnings(path)
+	}
+
 	tmpl, err := pageTemplates(stdlib)
 	if err != nil {
 		return "", nil, err
@@ -515,18 +416,20 @@ func CompileMarkdown(markdown []byte, stdlib *stdlib.Lib, path string, cfg types
 	// The page's set is handed on to the AST include and macro transformers,
 	// so that they see what the page's own fragments defined. The renderers
 	// keep drawing on the stdlib itself.
-	_, markdown, macroFiles, err := expandDirectives(path, cfg, markdown, tmpl)
+	written := markdown
+
+	_, markdown, macroFiles, err := expandDirectives(ctx, path, opts, markdown, tmpl)
 	if err != nil {
 		return "", nil, err
 	}
 
-	macroAttachments, err := attachMacroFiles(path, cfg, macroFiles)
+	macroAttachments, err := attachMacroFiles(path, opts, macroFiles)
 	if err != nil {
 		return "", nil, err
 	}
 
-	ghAlertsExtension := newConfluenceExtension(stdlib, path, cfg, tmpl)
-	htmlOutput, err := compileMarkdownWithExtension(markdown, ghAlertsExtension, "rendering markdown with GitHub Alerts support:\n%s")
+	ghAlertsExtension := newConfluenceExtension(ctx, stdlib, path, opts, tmpl)
+	htmlOutput, doc, err := compileMarkdownWithExtension(ctx, markdown, ghAlertsExtension, "rendering markdown with GitHub Alerts support:\n%s")
 	// A transformer cannot return an error from Transform, so each one that can
 	// fail keeps its failure for collection here.
 	if err == nil && ghAlertsExtension.Pipeline != nil && ghAlertsExtension.Pipeline.GetError() != nil {
@@ -540,52 +443,81 @@ func CompileMarkdown(markdown []byte, stdlib *stdlib.Lib, path string, cfg types
 	}
 
 	htmlOutput, replaced := sanitizeXMLChars(htmlOutput)
-	warnIllegalXMLChars(path, markdown, replaced)
+	warnIllegalXMLChars(markdown, replaced, opts.Warnings)
+	// Only that feature parses admonitions, so a page without it has none.
+	if slices.Contains(opts.Features, "mkdocsadmonitions") {
+		warnStrandedBodies(written, markdown, doc, opts.Warnings)
+	}
 
 	return htmlOutput, append(macroAttachments, ghAlertsExtension.Attachments...), nil
 }
 
-// CompileMarkdownLegacy compiles markdown using the legacy approach without GitHub Alerts transformer
-// This function is preserved for backward compatibility and testing purposes
-func CompileMarkdownLegacy(markdown []byte, stdlib *stdlib.Lib, path string, cfg types.MarkConfig) (string, []attachment.Attachment, error) {
-	tmpl, err := pageTemplates(stdlib)
-	if err != nil {
-		return "", nil, err
-	}
+// includeTransformer is the AST include transformer for the document at
+// path, reporting to its warnings.
+func includeTransformer(ctx context.Context, path string, opts Options, tmpl *template.Template) *ctransformer.IncludeTransformer {
+	t := ctransformer.NewIncludeTransformer(path, filepath.Dir(path), opts.IncludePath, tmpl)
+	t.Context = ctx
+	t.Warnings = opts.Warnings
+	t.Root = opts.Root
 
-	// The template set the expansion built is not carried forward: the legacy
-	// extension runs no include or macro transformer to hand it to.
-	_, markdown, macroFiles, err := expandDirectives(path, cfg, markdown, tmpl)
-	if err != nil {
-		return "", nil, err
-	}
-
-	macroAttachments, err := attachMacroFiles(path, cfg, macroFiles)
-	if err != nil {
-		return "", nil, err
-	}
-
-	confluenceExtension := NewConfluenceLegacyExtension(stdlib, path, cfg)
-	htmlOutput, err := compileMarkdownWithExtension(markdown, confluenceExtension, "rendering markdown with legacy renderer:\n%s")
-	if err != nil {
-		return "", nil, err
-	}
-
-	htmlOutput, replaced := sanitizeXMLChars(htmlOutput)
-	warnIllegalXMLChars(path, markdown, replaced)
-
-	return htmlOutput, append(macroAttachments, confluenceExtension.Attachments...), nil
+	return t
 }
 
-// ConfluenceExtension is a goldmark extension for GitHub Alerts with Transformer approach
-// This extension provides superior GitHub Alert processing by transforming [!NOTE], [!TIP], etc.
-// into proper Confluence macros while maintaining full compatibility with existing functionality.
-// This is now the primary/default extension.
+// macroTransformer is the AST macro transformer for the document at path.
+func macroTransformer(ctx context.Context, path string, opts Options, tmpl *template.Template) *ctransformer.MacroTransformer {
+	t := ctransformer.NewMacroTransformer(path, filepath.Dir(path), opts.IncludePath, tmpl)
+	t.Context = ctx
+	t.Root = opts.Root
+
+	return t
+}
+
+// imageRenderer renders images, reading local ones from the document's root.
+func (c *ConfluenceExtension) imageRenderer() html.Extension {
+	r := crenderer.NewConfluenceImageRenderer(c.Stdlib, c, c.Path, c.Options.ImageAlign).(*crenderer.ConfluenceImageRenderer)
+	r.Root = c.Options.Root
+	r.ImageMaxWidth = c.Options.ImageMaxWidth
+
+	return r
+}
+
+// linkRenderer renders links, reading linked files from the document's root.
+func (c *ConfluenceExtension) linkRenderer() html.Extension {
+	r := crenderer.NewConfluenceLinkRenderer(c.Stdlib, c, c.Path, c.Options.AttachReferenced).(*crenderer.ConfluenceLinkRenderer)
+	r.Root = c.Options.Root
+	r.Publishes = c.Options.Publishes
+
+	return r
+}
+
+// fencedCodeBlockRenderer renders fenced code blocks and the diagrams in
+// them, a d2 diagram reading what it names from the document's root.
+func (c *ConfluenceExtension) fencedCodeBlockRenderer() html.Extension {
+	r := crenderer.NewConfluenceFencedCodeBlockRenderer(c.ctx, c.Stdlib, c, c.Options.diagramConfig(), c.Path).(*crenderer.ConfluenceFencedCodeBlockRenderer)
+	r.Root = c.Options.Root
+
+	return r
+}
+
+// columnWidthsTransformer is the Column-Widths transformer for the document,
+// reporting to its warnings.
+func (c *ConfluenceExtension) columnWidthsTransformer() *ctransformer.ColumnWidthsTransformer {
+	t := ctransformer.NewColumnWidthsTransformer(c.Path)
+	t.Warnings = c.Options.Warnings
+
+	return t
+}
+
+// ConfluenceExtension is the goldmark extension that renders Markdown as
+// Confluence storage format, GitHub Alerts ([!NOTE], [!TIP], etc.) included.
+// It is a parser.Extension and an html.Extension at once.
 type ConfluenceExtension struct {
-	html.Config
+	// ctx is the compile's, handed to the renderers that draw diagrams and
+	// formulas, since goldmark renders without one.
+	ctx             context.Context
 	Stdlib          *stdlib.Lib
 	Path            string
-	MarkConfig      types.MarkConfig
+	Options         Options
 	Attachments     []attachment.Attachment
 	Pipeline        *ctransformer.PipelineTransformer
 	Links           *ctransformer.LinkTransformer
@@ -594,8 +526,9 @@ type ConfluenceExtension struct {
 
 // NewConfluenceExtension creates a new instance of the ConfluenceExtension, the
 // extension with GitHub Alerts support.
-// It is the standalone version that does not depend on feature flags.
-func NewConfluenceExtension(stdlib *stdlib.Lib, path string, cfg types.MarkConfig) *ConfluenceExtension {
+// It is the standalone version that does not depend on feature flags. ctx
+// bounds the diagrams and formulas the extension's renderers draw.
+func NewConfluenceExtension(ctx context.Context, stdlib *stdlib.Lib, path string, opts Options) *ConfluenceExtension {
 	var tmpl *template.Template
 	if stdlib != nil {
 		// A page's own copy, for the reason pageTemplates gives. Cloning a
@@ -604,30 +537,30 @@ func NewConfluenceExtension(stdlib *stdlib.Lib, path string, cfg types.MarkConfi
 		tmpl, _ = stdlib.Templates.Clone()
 	}
 
-	return newConfluenceExtension(stdlib, path, cfg, tmpl)
+	return newConfluenceExtension(ctx, stdlib, path, opts, tmpl)
 }
 
 // newConfluenceExtension is NewConfluenceExtension with the template set the
 // include and macro transformers parse into given by the caller.
-func newConfluenceExtension(stdlib *stdlib.Lib, path string, cfg types.MarkConfig, tmpl *template.Template) *ConfluenceExtension {
+func newConfluenceExtension(ctx context.Context, stdlib *stdlib.Lib, path string, opts Options, tmpl *template.Template) *ConfluenceExtension {
 	pipeline := ctransformer.NewPipelineTransformer(
 		// The base directory a template path is resolved against is the
 		// document's directory, not the document itself. Passing path for both
 		// made every relative Template: resolve under "doc.md/", which no
 		// filesystem has, so the AST macro and include transformers only ever
 		// worked when --include-path happened to cover the file.
-		ctransformer.NewMacroTransformer(path, filepath.Dir(path), cfg.IncludePath, tmpl),
-		ctransformer.NewIncludeTransformer(path, filepath.Dir(path), cfg.IncludePath, tmpl),
+		macroTransformer(ctx, path, opts, tmpl),
+		includeTransformer(ctx, path, opts, tmpl),
 	)
 	return &ConfluenceExtension{
-		Config:          html.NewConfig(),
+		ctx:             ctx,
 		Stdlib:          stdlib,
 		Path:            path,
-		MarkConfig:      cfg,
+		Options:         opts,
 		Attachments:     []attachment.Attachment{},
 		Pipeline:        pipeline,
-		Links:           ctransformer.NewLinkTransformer(cfg.ResolveLink),
-		AttachmentLinks: ctransformer.NewAttachmentTransformer(cfg.ResolveAttachment),
+		Links:           ctransformer.NewLinkTransformer(opts.ResolveLink),
+		AttachmentLinks: ctransformer.NewAttachmentTransformer(opts.ResolveAttachment),
 	}
 }
 
@@ -635,98 +568,76 @@ func (c *ConfluenceExtension) Attach(a attachment.Attachment) {
 	c.Attachments = append(c.Attachments, a)
 }
 
-// Extend extends the Goldmark processor with GitHub Alerts transformer and renderers
-// This method registers all necessary components for GitHub Alert processing:
+// RendererOptions implements html.Extension. It registers, in order:
 // 1. Core renderers for standard markdown elements
-// 2. GitHub Alerts specific renderers (blockquote and text) with higher priority
-// 3. GitHub Alerts AST transformer for preprocessing
-func (c *ConfluenceExtension) Extend(m goldmark.Markdown) {
-	// Register core renderers (excluding blockquote and text which we'll replace)
-	m.Renderer().AddOptions(renderer.WithNodeRenderers(
-		util.Prioritized(crenderer.NewConfluenceCodeBlockRenderer(c.Stdlib), 100),
-		util.Prioritized(crenderer.NewConfluenceFencedCodeBlockRenderer(c.Stdlib, c, c.MarkConfig, c.Path), 100),
-		util.Prioritized(crenderer.NewConfluenceHTMLBlockRenderer(c.Stdlib, c, c.Path, c.MarkConfig.ImageAlign), 100),
-		util.Prioritized(crenderer.NewConfluenceHeadingRenderer(c.Stdlib, c.MarkConfig.DropFirstH1), 100),
-		util.Prioritized(crenderer.NewConfluenceImageRenderer(c.Stdlib, c, c.Path, c.MarkConfig.ImageAlign), 100),
-		util.Prioritized(crenderer.NewConfluenceParagraphRenderer(), 100),
-		util.Prioritized(crenderer.NewConfluenceLinkRenderer(c.Stdlib, c, c.Path, c.MarkConfig.AttachReferenced), 100),
-		util.Prioritized(crenderer.NewConfluenceTaskListRenderer(), 100),
-		util.Prioritized(crenderer.NewConfluenceDefinitionListRenderer(), 100),
-	))
+// 2. GitHub Alerts specific renderers (blockquote and text)
+// 3. The renderers of the features that are switched on
+//
+// Each replaces html.New's renderer for the node kinds it names.
+func (c *ConfluenceExtension) RendererOptions(cfg *html.Config) []html.Option {
+	renderers := []html.Extension{
+		// The String and TextBlock nodes the transformers build.
+		ctransformer.NewHTMLRenderer(),
 
-	// Add GitHub Alerts specific renderers with higher priority to override defaults
-	// These renderers handle both GitHub Alerts and legacy blockquote syntax
-	m.Renderer().AddOptions(renderer.WithNodeRenderers(
-		util.Prioritized(crenderer.NewConfluenceGHAlertsBlockQuoteRenderer(), 200),
-		util.Prioritized(crenderer.NewConfluenceTextRenderer(c.MarkConfig.StripNewlines), 200),
-	))
+		// Core renderers (excluding blockquote and text which are replaced below)
+		crenderer.NewConfluenceCodeBlockRenderer(c.Stdlib),
+		c.fencedCodeBlockRenderer(),
+		crenderer.NewConfluenceHeadingRenderer(c.Stdlib, c.Options.DropH1),
+		c.imageRenderer(),
+		crenderer.NewConfluenceParagraphRenderer(),
+		c.linkRenderer(),
+		crenderer.NewConfluenceTaskListRenderer(),
+		crenderer.NewConfluenceDefinitionListRenderer(),
 
-	// Add AST Transformers for Macros, Includes, Layouts, and GitHub Alerts
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(c.Pipeline, 10),
-		util.Prioritized(ctransformer.NewLayoutTransformer(), 100),
-		util.Prioritized(ctransformer.NewGHAlertsTransformer(), 100),
-		// Last, so that it sees the headings includes and macros brought in as
-		// well as the ones written in the file, and so that heading ids have
-		// already been assigned.
-		util.Prioritized(ctransformer.NewAnchorTransformer(), 900),
-		// After the anchor transformer, so a heading that a manual anchor sits
-		// beside has already been matched to the links that name it.
-		util.Prioritized(ctransformer.NewManualAnchorTransformer(), 901),
-		// After includes and macros have brought their content in, so links
-		// inside an included fragment are resolved too.
-		// Before link resolution, so that a path a document declared as an
-		// attachment is taken as one rather than looked up as a page.
-		util.Prioritized(c.AttachmentLinks, 905),
-		util.Prioritized(c.Links, 910),
-	))
+		// GitHub Alerts specific renderers. These handle both GitHub Alerts
+		// and the "> Info:" blockquote syntax.
+		crenderer.NewConfluenceGHAlertsBlockQuoteRenderer(),
+		crenderer.NewConfluenceTextRenderer(c.Options.StripLinebreaks),
 
-	// Add date widget support if requested
-	if slices.Contains(c.MarkConfig.Features, "date") {
-		m.Parser().AddOptions(
-			parser.WithInlineParsers(
-				util.Prioritized(cparser.NewDateParser(), 99),
-			),
-		)
+		// goldmark's footnote parser is always on, so `[^1]` is always parsed.
+		// The only question is what renders it, and the alternative is the HTML
+		// goldmark's footnote renderer emits -- ids and fragment links, neither
+		// of which survives a Confluence page. That renderer is not registered
+		// at all.
+		crenderer.NewConfluenceFootnoteRenderer(c.Stdlib),
+	}
+	renderers = append(renderers, featureRenderers(c.Options.Features, featureDeps{c.ctx, c.Stdlib, c, c.Options})...)
 
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceDateRenderer(), 100),
-		))
+	return rendererOptions(cfg, renderers)
+}
+
+// ParserOptions implements parser.Extension. It registers the AST
+// transformers for macros, includes, layouts and GitHub Alerts, and the
+// parsers of the features that are switched on.
+func (c *ConfluenceExtension) ParserOptions(cfg *parser.Config) []parser.Option {
+	opts := []parser.Option{
+		parser.WithASTTransformers(ctransformer.ShapeTransformers()...),
+		parser.WithASTTransformers(
+			util.Prioritized[parser.ASTTransformer](c.Pipeline, 10),
+			util.Prioritized[parser.ASTTransformer](ctransformer.NewLayoutTransformer(), 100),
+			util.Prioritized[parser.ASTTransformer](ctransformer.NewGHAlertsTransformer(), 100),
+			util.Prioritized[parser.ASTTransformer](c.columnWidthsTransformer(), 100),
+			// Last, so that it sees the headings includes and macros brought in as
+			// well as the ones written in the file, and so that heading ids have
+			// already been assigned.
+			util.Prioritized[parser.ASTTransformer](ctransformer.NewAnchorTransformer(), 900),
+			// After the anchor transformer, so a heading that a manual anchor sits
+			// beside has already been matched to the links that name it.
+			util.Prioritized[parser.ASTTransformer](ctransformer.NewManualAnchorTransformer(), 901),
+			// After includes and macros have brought their content in, so links
+			// inside an included fragment are resolved too.
+			// Before link resolution, so that a path a document declared as an
+			// attachment is taken as one rather than looked up as a page.
+			util.Prioritized[parser.ASTTransformer](c.AttachmentLinks, 905),
+			util.Prioritized[parser.ASTTransformer](c.Links, 910),
+		),
 	}
 
 	// <details> reaches here only because the document wrote the tag, and the
 	// storage format has no way to carry it, so leaving it alone publishes
 	// markup Confluence discards or rejects. There is nothing to opt into.
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(ctransformer.NewDetailsTransformer(), 110),
-	))
-
-	// Add emoji shortcode support if requested
-	if slices.Contains(c.MarkConfig.Features, "emoji") {
-		m.Parser().AddOptions(parser.WithInlineParsers(
-			// The priority goldmark-emoji's own extension gives this parser.
-			// Nothing else in the set triggers on ':'.
-			util.Prioritized(emoji.NewParser(), 999),
-		))
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			// Only the parser is taken from goldmark-emoji, so the renderer it
-			// registers at 200 is not in play; 100 is what the rest of this
-			// file uses.
-			util.Prioritized(crenderer.NewConfluenceEmojiRenderer(c.Stdlib), 100),
-		))
-	}
-
-	// goldmark's footnote extension is always on, so `[^1]` is always parsed.
-	// The only question is what renders it, and the alternative is the HTML
-	// that extension emits -- ids and fragment links, neither of which survives
-	// a Confluence page.
-	m.Renderer().AddOptions(renderer.WithNodeRenderers(
-		// Below the 500 goldmark's own footnote extension registers at.
-		// Node renderers are registered from the highest priority number
-		// down, and each registration overwrites the last, so the *smaller*
-		// number is the one that ends up rendering the node.
-		util.Prioritized(crenderer.NewConfluenceFootnoteRenderer(c.Stdlib), 100),
+	opts = append(opts, parser.WithASTTransformers(
+		util.Prioritized[parser.ASTTransformer](ctransformer.NewDetailsTransformer(), 110),
 	))
 
 	// An <img> is a void tag, which the storage format -- being XML -- cannot
@@ -738,90 +649,30 @@ func (c *ConfluenceExtension) Extend(m goldmark.Markdown) {
 	// own into a Text node of markup, so that an <img> inside one is found
 	// there. At the same number as <details> the order between the two was
 	// whatever the sort left it.
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(ctransformer.NewHTMLImgTransformer(), 115),
+	opts = append(opts, parser.WithASTTransformers(
+		util.Prioritized[parser.ASTTransformer](ctransformer.NewHTMLImgTransformer(), 115),
 	))
 
-	// Add mkdocsadmonitions support if requested
-	if slices.Contains(c.MarkConfig.Features, "mkdocsadmonitions") {
-		m.Parser().AddOptions(
-			parser.WithBlockParsers(
-				util.Prioritized(cparser.NewAdmonitionParser(), 100),
-			),
-		)
+	opts = append(opts, featureParserOptions(c.Options.Features, cfg)...)
 
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceMkDocsAdmonitionRenderer(), 100),
-		))
-	}
+	opts = append(opts,
+		// Close the void elements, quote the attributes, escape the bare "&"s and
+		// repair the comments an author may have written by hand, which Markdown
+		// allows and storage format does not.
+		// After everything below it that owns raw HTML of its own -- the <img> and
+		// <details> transformers, and the manual anchor one at 901 -- so that this
+		// only sees what they left behind, and never turns an <img> or an
+		// <a id="a&b"> into storage format the transformer that owns it would then
+		// fail to recognise.
+		parser.WithASTTransformers(
+			util.Prioritized[parser.ASTTransformer](ctransformer.NewXMLWellFormedTransformer(), 950),
+		),
+		// Add confluence tag parser for <ac:*/> tags, tried before goldmark's
+		// link parser at 200.
+		parser.WithInlineParsers(
+			util.Prioritized(cparser.NewConfluenceTagParser(), 199),
+		),
+	)
 
-	// Add mention support if requested
-	if slices.Contains(c.MarkConfig.Features, "mention") {
-		m.Parser().AddOptions(
-			parser.WithInlineParsers(
-				util.Prioritized(cparser.NewMentionParser(), 99),
-			),
-		)
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceMentionRenderer(c.Stdlib), 100),
-		))
-	}
-
-	// Add math / latex formula support if requested
-	if slices.Contains(c.MarkConfig.Features, "math") {
-		m.Parser().AddOptions(parser.WithBlockParsers(
-			// Between goldmark's fenced code block (700) and its block quote
-			// (800). Below the fence so that a "$$" shown inside one stays a
-			// code sample, and above the paragraph (1000) it would otherwise
-			// become.
-			util.Prioritized(cparser.NewMathBlockParser(), 750),
-		))
-
-		m.Parser().AddOptions(parser.WithInlineParsers(
-			// Ahead of goldmark's own inline parsers, so that a formula holding
-			// markup characters -- and TeX is made of them -- is taken as a
-			// formula rather than partly as emphasis or a link.
-			util.Prioritized(cparser.NewMathParser(), 99),
-		))
-
-		m.Renderer().AddOptions(renderer.WithNodeRenderers(
-			util.Prioritized(crenderer.NewConfluenceMathRenderer(c.Stdlib, c, c.MarkConfig), 100),
-		))
-	}
-
-	// Add inline-link-card support if requested · renders auto-detected bare
-	// URLs with the `data-card-appearance="inline"` hint, prompting Confluence
-	// Cloud to display them as inline smart cards (page mentions, Jira issues,
-	// GitHub references, etc.) instead of plain hyperlinks.
-	if slices.Contains(c.MarkConfig.Features, "inline-link-card") {
-		m.Parser().AddOptions(parser.WithASTTransformers(
-			util.Prioritized(ctransformer.NewAutoLinkTransformer(), 110),
-		))
-	}
-
-	// Close the void elements, quote the attributes, escape the bare "&"s and
-	// repair the comments an author may have written by hand, which Markdown
-	// allows and storage format does not.
-	// After everything below it that owns raw HTML of its own -- the <img> and
-	// <details> transformers, and the manual anchor one at 901 -- so that this
-	// only sees what they left behind, and never turns an <img> or an
-	// <a id="a&b"> into storage format the transformer that owns it would then
-	// fail to recognise.
-	m.Parser().AddOptions(parser.WithASTTransformers(
-		util.Prioritized(ctransformer.NewXMLWellFormedTransformer(), 950),
-	))
-
-	// Add confluence tag parser for <ac:*/> tags
-	m.Parser().AddOptions(parser.WithInlineParsers(
-		util.Prioritized(cparser.NewConfluenceTagParser(), 199),
-	))
-}
-
-// CompileMarkdownWithTransformer compiles markdown using the transformer approach for GitHub Alerts
-// This function provides enhanced GitHub Alert processing while maintaining full compatibility
-// with existing markdown functionality. It transforms [!NOTE], [!TIP], etc. into proper titles.
-// This is an alias for CompileMarkdown for backward compatibility.
-func CompileMarkdownWithTransformer(markdown []byte, stdlib *stdlib.Lib, path string, cfg types.MarkConfig) (string, []attachment.Attachment, error) {
-	return CompileMarkdown(markdown, stdlib, path, cfg)
+	return opts
 }

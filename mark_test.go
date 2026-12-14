@@ -1,376 +1,774 @@
 package mark
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/kovetskiy/mark/v16/confluence"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/confluence/confluencetest"
+	"github.com/kovetskiy/mark/v17/mermaid"
+	"github.com/kovetskiy/mark/v17/report"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// ---------------------------------------------------------------------------
-// Helper function unit tests
-// ---------------------------------------------------------------------------
+// TestPublisherFetchesAttachmentsOnce pins the fix for the duplicate
+// GetAttachments. A Publisher resolves attachments twice per page -- declared
+// attachments, then diagrams found while rendering -- and each pass used to
+// issue its own paginated fetch of the same remote list.
+func TestPublisherFetchesAttachmentsOnce(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
 
-func TestTruncateSelection(t *testing.T) {
-	assert.Equal(t, "hello", truncateSelection("hello", 10))
-	assert.Equal(t, "hello", truncateSelection("hello", 5))
-	assert.Equal(t, "hell…", truncateSelection("hello", 4))
-	assert.Equal(t, "", truncateSelection("", 5))
-	// Multibyte runes count as single units.
-	assert.Equal(t, "世界…", truncateSelection("世界 is the world", 2))
-}
+	// A parentless page is only valid as the space homepage, so build a
+	// realistic tree: Home is the homepage, Parent sits under it.
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
 
-func TestLevenshteinDistance(t *testing.T) {
-	tests := []struct {
-		s1, s2 string
-		want   int
-	}{
-		{"", "", 0},
-		{"abc", "", 3},
-		{"", "abc", 3},
-		{"abc", "abc", 0},
-		{"abc", "axc", 1}, // one substitution
-		{"abc", "ab", 1},  // one deletion
-		{"ab", "abc", 1},  // one insertion
-		{"kitten", "sitting", 3},
-		// Multibyte: é is one rune, so distance from "héllo" to "hello" is 1.
-		{"héllo", "hello", 1},
+	dir := t.TempDir()
+	// A 1x1 PNG so the image-dimension probe has something valid to read.
+	png := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89,
 	}
-	for _, tt := range tests {
-		t.Run(tt.s1+"/"+tt.s2, func(t *testing.T) {
-			assert.Equal(t, tt.want, levenshteinDistance(tt.s1, tt.s2))
-		})
-	}
-}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "logo.png"), png, 0o600))
 
-func TestContextBefore(t *testing.T) {
-	// Basic cases.
-	assert.Equal(t, "", contextBefore("hello", 0, 10))
-	assert.Equal(t, "hello", contextBefore("hello", 5, 10))
-	assert.Equal(t, "llo", contextBefore("hello", 5, 3))
+	file := writeFile(t, dir, "doc.md", `<!-- Space: DOCS -->
+<!-- Parent: Parent -->
+<!-- Title: Attachment Doc -->
+<!-- Attachment: logo.png -->
 
-	// "héllo" is 6 bytes (h=1, é=2, l=1, l=1, o=1).
-	// maxBytes=4 → raw start=2, which lands mid-rune (é's continuation byte).
-	// Should advance to byte 3 (first 'l').
-	assert.Equal(t, "llo", contextBefore("héllo", 6, 4))
-}
+# Attachment Doc
 
-func TestContextAfter(t *testing.T) {
-	// Basic cases.
-	assert.Equal(t, "", contextAfter("hello", 5, 10))
-	assert.Equal(t, "hello", contextAfter("hello", 0, 10))
-	assert.Equal(t, "hel", contextAfter("hello", 0, 3))
+![logo](logo.png)
+`)
 
-	// "héllo" is 6 bytes. contextAfter(s, 0, 2) → raw end=2 (é's continuation
-	// byte), which is not a rune start. Should back up to 1, returning just "h".
-	assert.Equal(t, "h", contextAfter("héllo", 0, 2))
-}
-
-// makeComments builds an InlineComments value from alternating
-// (selection, markerRef) pairs, all with location "inline".
-func makeComments(pairs ...string) *confluence.InlineComments {
-	c := &confluence.InlineComments{}
-	for i := 0; i+1 < len(pairs); i += 2 {
-		selection, ref := pairs[i], pairs[i+1]
-		c.Results = append(c.Results, confluence.InlineCommentResult{
-			Extensions: confluence.InlineCommentExtensions{
-				Location: "inline",
-				InlineProperties: confluence.InlineCommentProperties{
-					OriginalSelection: selection,
-					MarkerRef:         ref,
-				},
+	config := Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
 			},
-		})
-	}
-	return c
-}
-
-func TestMergeComments(t *testing.T) {
-	body := "<p>Hello world</p>"
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-123">world</ac:inline-comment-marker></p>`
-	comments := makeComments("world", "uuid-123")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-123">world</ac:inline-comment-marker></p>`, result)
-}
-
-func TestMergeComments_Escaping(t *testing.T) {
-	body := "<p>Hello &amp; world</p>"
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-456">&amp;</ac:inline-comment-marker> world</p>`
-	comments := makeComments("&", "uuid-456")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-456">&amp;</ac:inline-comment-marker> world</p>`, result)
-}
-
-func TestMergeComments_Disambiguation(t *testing.T) {
-	body := "<p>Item one. Item two. Item one.</p>"
-	// Comment is on the second "Item one."
-	oldBody := `<p>Item one. Item two. <ac:inline-comment-marker ac:ref="uuid-1">Item one.</ac:inline-comment-marker></p>`
-	comments := makeComments("Item one.", "uuid-1")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	// Context should correctly pick the second occurrence
-	assert.Equal(t, `<p>Item one. Item two. <ac:inline-comment-marker ac:ref="uuid-1">Item one.</ac:inline-comment-marker></p>`, result)
-}
-
-// TestMergeComments_SelectionMissing verifies that a comment whose selection
-// no longer appears in the new body is dropped without returning an error or panicking.
-// A warning is logged so the user knows the comment was not relocated.
-func TestMergeComments_SelectionMissing(t *testing.T) {
-	body := "<p>Completely different content</p>"
-	oldBody := `<p><ac:inline-comment-marker ac:ref="uuid-gone">old text</ac:inline-comment-marker></p>`
-	comments := makeComments("old text", "uuid-gone")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	// Comment is dropped; body is returned unchanged.
-	assert.Equal(t, body, result)
-}
-
-// TestMergeComments_OverlappingSelections verifies that when two comments
-// reference overlapping text regions the later one (by position) is kept and
-// the earlier overlapping one is dropped rather than corrupting the body.
-func TestMergeComments_OverlappingSelections(t *testing.T) {
-	body := "<p>foo bar baz</p>"
-	// Neither comment has a marker in oldBody, so no positional context is
-	// available; the algorithm falls back to a plain string search.
-	oldBody := "<p>foo bar baz</p>"
-	// "foo bar" starts at 3, ends at 10; "bar baz" starts at 7, ends at 14.
-	// They overlap on "bar".  The later match (uuid-B at position 7) wins.
-	comments := makeComments("foo bar", "uuid-A", "bar baz", "uuid-B")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>foo <ac:inline-comment-marker ac:ref="uuid-B">bar baz</ac:inline-comment-marker></p>`, result)
-}
-
-// TestMergeComments_NilComments verifies that a nil comments pointer is
-// handled gracefully and the new body is returned unchanged.
-func TestMergeComments_NilComments(t *testing.T) {
-	body := "<p>Hello world</p>"
-	result, err := mergeComments(body, "", nil)
-	assert.NoError(t, err)
-	assert.Equal(t, body, result)
-}
-
-// TestMergeComments_HTMLEntities verifies that selections containing HTML
-// entities (&lt;, &gt;) are matched correctly. The API returns raw (unescaped)
-// text for OriginalSelection; htmlEscapeText encodes &, < and > to their
-// entity forms before searching.
-func TestMergeComments_HTMLEntities(t *testing.T) {
-	body := `<p>Hello &lt;world&gt; it&#39;s me</p>`
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-ent">&lt;world&gt;</ac:inline-comment-marker> it&#39;s me</p>`
-	// The API returns the raw (unescaped) selection text.
-	comments := makeComments("<world>", "uuid-ent")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-ent">&lt;world&gt;</ac:inline-comment-marker> it&#39;s me</p>`, result)
-}
-
-// TestMergeComments_ApostropheEncoded verifies the known limitation: when a
-// selection includes an apostrophe that Confluence stores as the numeric
-// entity &#39; in the page body, mergeComments cannot locate the selection
-// (htmlEscapeText does not encode ' to &#39;) and the comment is dropped with
-// a warning rather than panicking or producing invalid output.
-func TestMergeComments_ApostropheEncoded(t *testing.T) {
-	// New body uses &#39; entity (as Confluence sometimes stores apostrophes).
-	body := `<p>Hello &lt;world&gt; it&#39;s me</p>`
-	// Old body has the comment marker around a selection that includes an apostrophe.
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-apos-enc">&lt;world&gt; it&#39;s</ac:inline-comment-marker> me</p>`
-	// The API returns the raw unescaped selection including a literal apostrophe.
-	comments := makeComments("<world> it's", "uuid-apos-enc")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	// The comment is dropped (body unchanged) because htmlEscapeText("it's")
-	// produces "it's", which doesn't match "it&#39;s" in the new body.
-	assert.Equal(t, body, result)
-}
-
-// TestMergeComments_ApostropheSelection verifies that a selection containing a
-// literal apostrophe is found when the new body also contains a literal
-// apostrophe (as mark's renderer typically emits). This exercises the
-// htmlEscapeText path which intentionally does not encode ' or ".
-func TestMergeComments_ApostropheSelection(t *testing.T) {
-	body := `<p>Hello it's a test</p>`
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-apos">it's</ac:inline-comment-marker> a test</p>`
-	// The API returns the raw (unescaped) selection text with a literal apostrophe.
-	comments := makeComments("it's", "uuid-apos")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-apos">it's</ac:inline-comment-marker> a test</p>`, result)
-}
-
-// TestMergeComments_NestedTags verifies that a marker whose stored content
-// contains nested inline tags (e.g. <strong>) is still recognised by
-// markerRegex and the comment is correctly relocated into the new body.
-func TestMergeComments_NestedTags(t *testing.T) {
-	// The new body contains plain bold text (no marker yet).
-	body := "<p>Hello <strong>world</strong></p>"
-	// The old body already has the marker wrapping the bold tag.
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-nested"><strong>world</strong></ac:inline-comment-marker></p>`
-	// The API returns the raw selected text without markup.
-	comments := makeComments("world", "uuid-nested")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <strong><ac:inline-comment-marker ac:ref="uuid-nested">world</ac:inline-comment-marker></strong></p>`, result)
-}
-
-// TestMergeComments_EmptySelection verifies that a comment with an empty
-// OriginalSelection is skipped without panicking and the body is returned
-// unchanged.
-func TestMergeComments_EmptySelection(t *testing.T) {
-	body := "<p>Hello world</p>"
-	comments := makeComments("", "uuid-empty")
-
-	result, err := mergeComments(body, body, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, body, result)
-}
-
-// TestMergeComments_DuplicateMarkerRef verifies that multiple comment results
-// sharing the same MarkerRef (e.g. threaded replies) produce exactly one
-// <ac:inline-comment-marker> insertion rather than nested duplicates.
-func TestMergeComments_DuplicateMarkerRef(t *testing.T) {
-	body := "<p>Hello world</p>"
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-dup">world</ac:inline-comment-marker></p>`
-	// Two results with identical ref — simulates threaded replies.
-	comments := makeComments("world", "uuid-dup", "world", "uuid-dup")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-dup">world</ac:inline-comment-marker></p>`, result)
-}
-
-// ---------------------------------------------------------------------------
-// Additional mergeComments scenario tests
-// ---------------------------------------------------------------------------
-
-// TestMergeComments_MultipleComments verifies that two non-overlapping comments
-// are both correctly re-embedded via back-to-front replacement.
-func TestMergeComments_MultipleComments(t *testing.T) {
-	body := "<p>Hello world and foo bar</p>"
-	oldBody := `<p>Hello <ac:inline-comment-marker ac:ref="uuid-1">world</ac:inline-comment-marker> and foo <ac:inline-comment-marker ac:ref="uuid-2">bar</ac:inline-comment-marker></p>`
-	comments := makeComments("world", "uuid-1", "bar", "uuid-2")
-
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>Hello <ac:inline-comment-marker ac:ref="uuid-1">world</ac:inline-comment-marker> and foo <ac:inline-comment-marker ac:ref="uuid-2">bar</ac:inline-comment-marker></p>`, result)
-}
-
-// TestMergeComments_EmptyResults verifies that an InlineComments value with a
-// non-nil but empty Results slice is handled gracefully.
-func TestMergeComments_EmptyResults(t *testing.T) {
-	body := "<p>Hello world</p>"
-	result, err := mergeComments(body, body, &confluence.InlineComments{})
-	assert.NoError(t, err)
-	assert.Equal(t, body, result)
-}
-
-// TestMergeComments_NonInlineLocation verifies that page-level comments
-// (location != "inline") are silently skipped and the body is unchanged.
-func TestMergeComments_NonInlineLocation(t *testing.T) {
-	body := "<p>Hello world</p>"
-	comments := &confluence.InlineComments{
-		Results: []confluence.InlineCommentResult{
-			{
-				Extensions: confluence.InlineCommentExtensions{
-					Location: "page",
-					InlineProperties: confluence.InlineCommentProperties{
-						OriginalSelection: "Hello",
-						MarkerRef:         "uuid-page",
-					},
-				},
-			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
 		},
 	}
-	result, err := mergeComments(body, body, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, body, result)
+
+	server.ResetRequests()
+
+	target, err := publishOne(context.Background(), file, api, config.PublishConfig)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+
+	assert.Equal(t, 1, server.CountRequests("GET", "/child/attachment"),
+		"the remote attachment list should be fetched once per page")
+
+	stored := server.Attachments(target.ID)
+	require.Len(t, stored, 1)
+	assert.Equal(t, "logo.png", stored[0].Filename)
 }
 
-// TestMergeComments_NoContext verifies that when a comment's MarkerRef has no
-// corresponding marker in oldBody (no context available) the first occurrence
-// of the selection in the new body is used.
-func TestMergeComments_NoContext(t *testing.T) {
-	body := "<p>foo bar foo</p>"
-	oldBody := "<p>foo bar foo</p>" // no markers → no context
-	comments := makeComments("foo", "uuid-noctx")
+// TestPublisherCreatesAndUpdatesPage is a smoke test for the whole
+// orchestration path, which had no coverage at all: metadata, ancestry, page
+// creation, body upload and labels in one run.
+func TestPublisherCreatesAndUpdatesPage(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
 
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	// First occurrence of "foo" is at position 3.
-	assert.Equal(t, `<p><ac:inline-comment-marker ac:ref="uuid-noctx">foo</ac:inline-comment-marker> bar foo</p>`, result)
+	// A parentless page is only valid as the space homepage, so build a
+	// realistic tree: Home is the homepage, Parent sits under it.
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
+
+	dir := t.TempDir()
+	file := writeFile(t, dir, "doc.md", `<!-- Space: DOCS -->
+<!-- Parent: Parent -->
+<!-- Title: New Page -->
+<!-- Label: alpha -->
+
+# New Page
+
+Some **content**.
+`)
+
+	config := Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}
+
+	target, err := publishOne(context.Background(), file, api, config.PublishConfig)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+
+	stored := server.Page(target.ID)
+	require.NotNil(t, stored)
+	assert.Equal(t, "New Page", stored.Title)
+	assert.Contains(t, stored.Body, "<strong>content</strong>")
+	assert.Equal(t, []string{"alpha"}, stored.Labels)
+
+	// The page was created under the declared parent.
+	parent, err := api.FindPage(context.Background(), "DOCS", "Parent", "page")
+	require.NoError(t, err)
+	assert.Equal(t, parent.ID, stored.ParentID)
 }
 
-// TestMergeComments_UTF8 verifies that selections and bodies containing
-// multibyte UTF-8 characters are handled correctly.
-func TestMergeComments_UTF8(t *testing.T) {
-	body := "<p>こんにちは世界</p>"
-	oldBody := `<p>こんにちは<ac:inline-comment-marker ac:ref="uuid-jp">世界</ac:inline-comment-marker></p>`
-	comments := makeComments("世界", "uuid-jp")
+func TestPublisherAppliesFrontMatterRestrictions(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
 
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>こんにちは<ac:inline-comment-marker ac:ref="uuid-jp">世界</ac:inline-comment-marker></p>`, result)
+	file := writeFile(t, t.TempDir(), "doc.md", `---
+space: DOCS
+parents: [Parent]
+title: Restricted
+restrictions:
+  read:
+    groups: [docs-readers]
+---
+
+# Restricted
+`)
+
+	target, err := publishOne(context.Background(), file, api, PublishConfig{
+		Rendering: RenderingConfig{
+			Features: []string{"frontmatter"},
+		},
+		Output: io.Discard,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, server.CountRequests("PUT", "/restriction"))
+
+	restrictionIndex, contentIndex := -1, -1
+	for i, request := range server.Requests() {
+		if request.Method == http.MethodPut && strings.HasSuffix(request.Path, "/restriction") {
+			restrictionIndex = i
+		}
+		if request.Method == http.MethodPut && strings.HasSuffix(request.Path, "/content/"+target.ID) {
+			contentIndex = i
+		}
+	}
+	assert.Less(t, restrictionIndex, contentIndex,
+		"restrictions must be set before content is uploaded")
 }
 
-// TestMergeComments_SelectionWithQuotes verifies that a selection containing
-// apostrophes or double-quotes is found correctly in the new body even though
-// html.EscapeString would encode those characters. Only &, <, > should be
-// escaped when searching.
-func TestMergeComments_SelectionWithQuotes(t *testing.T) {
-	body := `<p>It's a "test" page</p>`
-	oldBody := `<p>It's a <ac:inline-comment-marker ac:ref="uuid-q">"test"</ac:inline-comment-marker> page</p>`
-	comments := makeComments(`"test"`, "uuid-q")
+// TestRootLevelPageIsAdoptedRatherThanRefused is issue #88's neighbourhood.
+// Publishing to the space homepage works, and always has since the homepage is
+// recognised. A page sitting beside it at the root did not: mark placed a
+// document with no declared parents under the space root page, saw the existing
+// page was not there, and refused.
+//
+// That left such a page unpublishable by any means, because declaring the
+// parent it ought to have is exactly what produces the state being refused.
+func TestRootLevelPageIsAdoptedRatherThanRefused(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
 
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, `<p>It's a <ac:inline-comment-marker ac:ref="uuid-q">"test"</ac:inline-comment-marker> page</p>`, result)
+	// Somebody created this at the space root, outside mark.
+	orphan := server.AddPage("DOCS", "Standalone", "page", "")
+
+	dir := t.TempDir()
+	file := writeFile(t, dir, "doc.md", "<!-- Space: DOCS -->\n<!-- Title: Standalone -->\n\nAdopted body.\n")
+	require.NoError(t, Run(context.Background(), Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}), "a page at the space root must be publishable")
+
+	after := server.Page(orphan.ID)
+	require.NotNil(t, after)
+	assert.Contains(t, after.Body, "Adopted body.",
+		"the existing page should have been updated, not passed over")
+	assert.Equal(t, home.ID, after.ParentID,
+		"and moved under the root page, which is where a document with no declared parents belongs")
+
+	assert.Equal(t, 1, countPagesTitled(t, server, "Standalone"),
+		"no second page should have appeared")
+	_ = api
 }
 
-// TestMergeComments_DuplicateMarkerRefDropped verifies that when multiple
-// comment results share the same MarkerRef and the selection cannot be found,
-// only a single warning is emitted (not one per result).
-func TestMergeComments_DuplicateMarkerRefDropped(t *testing.T) {
-	body := "<p>Hello world</p>"
-	// Duplicate refs, but selection "gone" is not present in body or oldBody.
-	comments := makeComments("gone", "uuid-dup2", "gone", "uuid-dup2")
+// TestHomepageItselfIsStillPublishable guards the case that already worked:
+// the homepage has no ancestors either, and must not be mistaken for a page
+// that needs moving under itself.
+func TestHomepageItselfIsStillPublishable(t *testing.T) {
+	server := confluencetest.New(t)
+	home := server.AddPage("DOCS", "Team Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
 
-	result, err := mergeComments(body, body, comments)
-	assert.NoError(t, err)
-	assert.Equal(t, body, result) // body unchanged, single warning logged
+	dir := t.TempDir()
+	file := writeFile(t, dir, "home.md", "<!-- Space: DOCS -->\n<!-- Title: Team Home -->\n\nWelcome!\n")
+	require.NoError(t, Run(context.Background(), Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}))
+
+	after := server.Page(home.ID)
+	require.NotNil(t, after)
+	assert.Contains(t, after.Body, "Welcome!")
+	assert.Empty(t, after.ParentID, "the homepage must stay at the root")
 }
 
-// TestMergeComments_CDATASelection verifies that a selection inside a
-// CDATA-backed macro body (e.g. ac:code) is matched even though < and > are
-// stored as raw characters rather than HTML entities. The raw form is tried as
-// a fallback when the escaped form is not found.
-func TestMergeComments_CDATASelection(t *testing.T) {
-	// New body contains a code macro with CDATA — raw < and > in the content.
-	body := `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[func foo() { return <nil> }]]></ac:plain-text-body></ac:structured-macro>`
-	// Old body has the marker around the raw selection inside CDATA.
-	oldBody := `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[func foo() { return <ac:inline-comment-marker ac:ref="uuid-cdata"><nil></ac:inline-comment-marker> }]]></ac:plain-text-body></ac:structured-macro>`
-	// The API returns the raw (unescaped) selection.
-	comments := makeComments("<nil>", "uuid-cdata")
+// TestIgnoredRegionIsNotPublished is the point of issue #317: a document that
+// reads well in both places. Something that renders badly in Confluence -- a
+// GitHub table of contents, a plain-text stand-in for a macro -- stays in the
+// file and out of the page.
+func TestIgnoredRegionIsNotPublished(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
 
-	result, err := mergeComments(body, oldBody, comments)
-	assert.NoError(t, err)
-	// The raw selection "<nil>" should be found and wrapped with a marker.
-	assert.Equal(t, `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[func foo() { return <ac:inline-comment-marker ac:ref="uuid-cdata"><nil></ac:inline-comment-marker> }]]></ac:plain-text-body></ac:structured-macro>`, result)
+	dir := t.TempDir()
+	file := writeFile(t, dir, "doc.md", `<!-- Space: DOCS -->
+<!-- Parent: Parent -->
+<!-- Title: Doc -->
+
+Published body.
+
+<!-- ac:ignore -->
+## Contents
+
+- [One](#one)
+- [Two](#two)
+<!-- ac:ignore end -->
+
+Also published.
+`)
+	require.NoError(t, Run(context.Background(), Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}))
+
+	page, err := api.FindPage(context.Background(), "DOCS", "Doc", "page")
+	require.NoError(t, err)
+	require.NotNil(t, page)
+
+	body := server.Page(page.ID).Body
+	assert.Contains(t, body, "Published body.")
+	assert.Contains(t, body, "Also published.")
+	assert.NotContains(t, body, "Contents", "the ignored region must not reach Confluence")
+	assert.NotContains(t, body, "ac:ignore", "and neither must the markers")
+}
+
+// TestIgnoredRegionTakesItsAttachmentsWithIt: an image only referenced inside
+// an ignored region must not be uploaded. Nothing on the page would point at
+// it, so it would sit there as an orphan.
+func TestIgnoredRegionTakesItsAttachmentsWithIt(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
+
+	dir := t.TempDir()
+	png := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89,
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "hidden.png"), png, 0o600))
+
+	file := writeFile(t, dir, "doc.md", `<!-- Space: DOCS -->
+<!-- Parent: Parent -->
+<!-- Title: Doc -->
+
+Body.
+
+<!-- ac:ignore -->
+![hidden](hidden.png)
+<!-- ac:ignore end -->
+`)
+	require.NoError(t, Run(context.Background(), Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}))
+
+	page, err := api.FindPage(context.Background(), "DOCS", "Doc", "page")
+	require.NoError(t, err)
+	require.NotNil(t, page)
+
+	assert.Empty(t, server.Attachments(page.ID),
+		"an image only referenced inside an ignored region should not be uploaded")
+}
+
+// TestIgnoredRegionInsideAnIncludeIsNotPublished: a fragment can mark regions
+// as not for Confluence just as the document including it can. Without this the
+// region and its markers both reached the page, which is the more surprising
+// half -- the feature appeared to work until somebody moved the content into an
+// include.
+func TestIgnoredRegionInsideAnIncludeIsNotPublished(t *testing.T) {
+	server := confluencetest.New(t)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+	server.AddPage("DOCS", "Parent", "page", home.ID)
+
+	dir := t.TempDir()
+	writeFile(t, dir, "part.md", `Included body.
+
+<!-- ac:ignore -->
+HIDDEN FROM CONFLUENCE
+<!-- ac:ignore end -->
+`)
+	file := writeFile(t, dir, "doc.md", `<!-- Space: DOCS -->
+<!-- Parent: Parent -->
+<!-- Title: Doc -->
+
+Top.
+
+<!-- Include: part.md -->
+`)
+	require.NoError(t, Run(context.Background(), Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: file,
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}))
+
+	page, err := api.FindPage(context.Background(), "DOCS", "Doc", "page")
+	require.NoError(t, err)
+	require.NotNil(t, page)
+
+	body := server.Page(page.ID).Body
+	assert.Contains(t, body, "Included body.")
+	assert.NotContains(t, body, "HIDDEN FROM CONFLUENCE")
+	assert.NotContains(t, body, "ac:ignore")
+}
+
+// publisherFixture is one publishable document and the server it goes to,
+// for comparing what a Publisher and Run make of the same settings.
+func publisherFixture(t *testing.T, body string) (*confluencetest.Server, *confluence.API, string, Config) {
+	t.Helper()
+
+	server := confluencetest.New(t)
+	home := server.AddPage("DOCS", "Home", "page", "")
+	server.SetHomepage("DOCS", home.ID)
+
+	dir := t.TempDir()
+	file := writeFile(t, dir, "doc.md", "<!-- Space: DOCS -->\n<!-- Title: Doc -->\n\n"+body)
+
+	config := Config{
+		PublishConfig: PublishConfig{
+			Rendering: RenderingConfig{
+				Features: []string{"mention"},
+			},
+			Output: io.Discard,
+		},
+		Files: filepath.Join(dir, "doc.md"),
+		Connection: ConnectionConfig{
+			BaseURL:  server.URL,
+			Username: "user",
+			Password: "token",
+		},
+	}
+
+	return server, confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"}), file, config
+}
+
+// TestPublisherRefusesWhatRunRefuses: a Publisher is the library's other way
+// in, and refuses the publish settings Run refuses, in the same words and
+// before Confluence is asked anything.
+func TestPublisherRefusesWhatRunRefuses(t *testing.T) {
+	cases := map[string]func(*Config){
+		"an unknown mermaid engine": func(c *Config) { c.Rendering.MermaidEngine = "graphviz" },
+		"an unknown mermaid output": func(c *Config) { c.Rendering.MermaidOutput = "jpeg" },
+		"a bundle inside a png":     func(c *Config) { c.Rendering.MermaidBundle = true },
+		"an unknown d2 output":      func(c *Config) { c.Rendering.D2Output = "jpeg" },
+		"an unknown math output":    func(c *Config) { c.Rendering.MathOutput = "jpeg" },
+		"an unknown appearance":     func(c *Config) { c.Page.ContentAppearance = "wide" },
+		"a fixed appearance":        func(c *Config) { c.Page.ContentAppearance = "fixed" },
+		"a d2 scale of nothing": func(c *Config) {
+			c.Rendering.Features = []string{"d2"}
+			c.Rendering.D2Scale = math.NaN()
+		},
+		"warn-only with nothing checked": func(c *Config) { c.Links.CheckLinksWarnOnly = true },
+		"an unknown link check":          func(c *Config) { c.Links.CheckLinks = []string{"everything"} },
+	}
+
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			server, api, _, config := publisherFixture(t, "Body.\n")
+			change(&config)
+
+			runErr := Run(context.Background(), config)
+			require.Error(t, runErr)
+
+			server.ResetRequests()
+
+			publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+			require.Error(t, err)
+			assert.Nil(t, publisher)
+			assert.Equal(t, runErr.Error(), err.Error(), "the same setting is refused in the same words")
+			assert.Empty(t, server.Requests(), "refused before Confluence is asked anything")
+		})
+	}
+}
+
+// TestRunRefusesAnUnknownEngineBeforeTheGlob: a mermaid engine mark does not
+// know is a setting like any other, said before a glob that matches nothing.
+func TestRunRefusesAnUnknownEngineBeforeTheGlob(t *testing.T) {
+	_, _, file, config := publisherFixture(t, "Body.\n")
+	config.Files = filepath.Join(filepath.Dir(file), "missing-*.md")
+	config.Rendering.MermaidEngine = "graphviz"
+
+	err := Run(context.Background(), config)
+	require.ErrorContains(t, err, "unknown mermaid engine")
+}
+
+// TestPublisherUsesTheMermaidEngine: a library caller asking a Publisher for
+// merman gets merman, not whichever engine some earlier run chose.
+func TestPublisherUsesTheMermaidEngine(t *testing.T) {
+	// No merman to be found, so the diagram fails in a way only merman can:
+	// Chrome would have drawn it.
+	t.Setenv("PATH", t.TempDir())
+
+	_, api, file, config := publisherFixture(t, "```mermaid\ngraph TD\n  A --> B\n```\n")
+	config.Rendering.Features = []string{"mermaid"}
+	config.Rendering.MermaidEngine = mermaid.EngineMerman
+
+	_, err := publishOne(context.Background(), file, api, config.PublishConfig)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unable to start the merman render engine")
+}
+
+// TestPublisherReportsMissingPagesAsRunDoes: the ac: links a run leaves
+// unresolved are counted and introduced, and so are a Publisher's.
+func TestPublisherReportsMissingPagesAsRunDoes(t *testing.T) {
+	_, api, file, config := publisherFixture(t, "See [it](ac:Nowhere).\n")
+	config.Links.CheckLinks = []string{"confluence"}
+
+	runErr := Run(context.Background(), config)
+	require.Error(t, runErr)
+
+	_, err := publishOne(context.Background(), file, api, config.PublishConfig)
+	require.Error(t, err)
+
+	assert.Contains(t, err.Error(), "1 link does not resolve:\n  ")
+	assert.Contains(t, err.Error(), `"Nowhere"`)
+	assert.Equal(t, runErr.Error(), err.Error())
+}
+
+// TestRunStopsBetweenFiles: Run is an exported entry point, so a library
+// caller can be publishing hundreds of documents with no way to ask it to stop.
+// A run cancelled before it starts publishes nothing at all.
+func TestRunStopsBetweenFiles(t *testing.T) {
+	server, _ := docsSpace(t)
+	dir := t.TempDir()
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First"))
+	writeFile(t, dir, "b.md", markdownWithTitle("Second"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := Run(ctx, publishConfig(server.URL, filepath.Join(dir, "*.md")))
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 0, countPagesTitled(t, server, "First"),
+		"a run cancelled before it starts publishes nothing")
+}
+
+// TestRunPublishesWhenNotCancelled is the control.
+func TestRunPublishesWhenNotCancelled(t *testing.T) {
+	server, _ := docsSpace(t)
+	dir := t.TempDir()
+
+	file := writeFile(t, dir, "doc.md", markdownWithTitle("Published"))
+
+	require.NoError(t, Run(context.Background(), publishConfig(server.URL, file)))
+	assert.Equal(t, 1, countPagesTitled(t, server, "Published"))
+}
+
+// TestPublisherIsCancellable covers the library's entry point, which a
+// caller loops over itself.
+func TestPublisherIsCancellable(t *testing.T) {
+	server, api := docsSpace(t)
+	dir := t.TempDir()
+
+	file := writeFile(t, dir, "doc.md", markdownWithTitle("Not Published"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := publishOne(ctx, file, api, publishConfig(server.URL, file).PublishConfig)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 0, countPagesTitled(t, server, "Not Published"))
+}
+
+// TestRunStopsARunBlockedOnASlowRequest: cancellation reaches the
+// request in flight. The fake holds the second file's first lookup until the
+// client gives up on it, as a Confluence that has stopped answering would, and
+// cancelling the run's context ends the run there rather than after the
+// two-minute response-header timeout. The page that lookup was for is never
+// created, the one before it stands, and the page manifest is still saved on
+// the way out, under a context of its own: the second run proves it by finding
+// the first page again after its title changed.
+func TestRunStopsARunBlockedOnASlowRequest(t *testing.T) {
+	server, _ := docsSpace(t)
+	dir := t.TempDir()
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First"))
+	writeFile(t, dir, "b.md", markdownWithTitle("Second"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	blocked := make(chan struct{})
+	var once sync.Once
+	server.SetFail(func(r *http.Request) (int, string, bool) {
+		if r.URL.Query().Get("title") != "Second" {
+			return 0, "", false
+		}
+		once.Do(func() { close(blocked) })
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+		}
+		return http.StatusServiceUnavailable, `{"message":"too late"}`, true
+	})
+
+	go func() {
+		<-blocked
+		cancel()
+	}()
+
+	config := publishConfig(server.URL, filepath.Join(dir, "*.md"))
+	config.Tracking.TrackPages = true
+
+	started := time.Now()
+	err := Run(ctx, config)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(started), 10*time.Second, "the blocked request was not cut short")
+
+	server.SetFail(nil)
+	assert.Equal(t, 0, countPagesTitled(t, server, "Second"),
+		"the file being published when the run was cancelled did not finish")
+	first := findPageTitled(t, server, "First")
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First Renamed"))
+	require.NoError(t, Run(context.Background(), config))
+
+	assert.Equal(t, first.ID, findPageTitled(t, server, "First Renamed").ID,
+		"the manifest saved by the cancelled run found the page it made")
+}
+
+// TestContinueOnErrorDoesNotSwallowACancellation: with --continue-on-error a
+// failed file is logged and the run moves on, but a file that failed because
+// the run was cancelled is not a file failure. Cancelled while the last file
+// publishes, the run reports that it was stopped, not that some files
+// failed.
+func TestContinueOnErrorDoesNotSwallowACancellation(t *testing.T) {
+	server, _ := docsSpace(t)
+	dir := t.TempDir()
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First"))
+	writeFile(t, dir, "b.md", markdownWithTitle("Second"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	blocked := make(chan struct{})
+	var once sync.Once
+	server.SetFail(func(r *http.Request) (int, string, bool) {
+		if r.URL.Query().Get("title") != "Second" {
+			return 0, "", false
+		}
+		once.Do(func() { close(blocked) })
+		<-r.Context().Done()
+		return http.StatusServiceUnavailable, `{"message":"too late"}`, true
+	})
+
+	go func() {
+		<-blocked
+		cancel()
+	}()
+
+	config := publishConfig(server.URL, filepath.Join(dir, "*.md"))
+	config.ContinueOnError = true
+
+	err := Run(ctx, config)
+
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// findPageTitled looks a page up with a client of its own, for the reason
+// countPagesTitled gives.
+func findPageTitled(t *testing.T, server *confluencetest.Server, title string) *confluence.PageInfo {
+	t.Helper()
+
+	page, err := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"}).FindPage(context.Background(), "DOCS", title, "page")
+	require.NoError(t, err)
+	require.NotNil(t, page, "no page titled %q", title)
+
+	return page
+}
+
+// TestACancelledExplicitManifestSaveIsNotReportedOnceSaved: under
+// --continue-on-error a run cancelled while its last file publishes still
+// reaches the explicit save at the end. Made under the run's own context, that
+// save would be refused before it was sent and go into the report and the
+// error, while the save on the way out wrote the manifest under a detached
+// context -- so the report would say a manifest that had been saved was not.
+func TestACancelledExplicitManifestSaveIsNotReportedOnceSaved(t *testing.T) {
+	server, _ := docsSpace(t)
+	dir := t.TempDir()
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First"))
+	writeFile(t, dir, "b.md", markdownWithTitle("Second"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The last file's first lookup cancels the run and is held until the
+	// client gives up on it, so that file fails on the cancellation and the
+	// run goes on to the end, as --continue-on-error has it do.
+	server.SetFail(func(r *http.Request) (int, string, bool) {
+		if r.URL.Query().Get("title") != "Second" {
+			return 0, "", false
+		}
+		cancel()
+		<-r.Context().Done()
+		return http.StatusServiceUnavailable, `{"message":"too late"}`, true
+	})
+
+	var out bytes.Buffer
+	config := publishConfig(server.URL, filepath.Join(dir, "*.md"))
+	config.Tracking.TrackPages = true
+	config.ContinueOnError = true
+	config.Report.OutputFormat = report.FormatJSON
+	config.Output = &out
+
+	err := Run(ctx, config)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "unable to save page manifest")
+
+	var parsed report.Report
+	require.NoError(t, json.Unmarshal(out.Bytes(), &parsed))
+	for _, line := range parsed.Errors {
+		assert.NotContains(t, line, "unable to save page manifest", out.String())
+	}
+
+	// And it was saved: the next run finds the first page after its title
+	// changed.
+	server.SetFail(nil)
+	first := findPageTitled(t, server, "First")
+
+	writeFile(t, dir, "a.md", markdownWithTitle("First Renamed"))
+	config.ContinueOnError = false
+	config.Report.OutputFormat = ""
+	config.Output = io.Discard
+	require.NoError(t, Run(context.Background(), config))
+
+	assert.Equal(t, first.ID, findPageTitled(t, server, "First Renamed").ID,
+		"the manifest saved by the cancelled run found the page it made")
+}
+
+// TestPageURLTakesOneFile: a page id names one page, so a pattern matching
+// several files is refused before anything is published over it.
+func TestPageURLTakesOneFile(t *testing.T) {
+	server, _ := docsSpace(t)
+	target := server.AddPage("DOCS", "Target", "page", "")
+	dir := t.TempDir()
+	writeFile(t, dir, "a.md", "# A\n\nFirst.\n")
+	writeFile(t, dir, "b.md", "# B\n\nSecond.\n")
+
+	config := trackingConfig(server, filepath.Join(dir, "*.md"))
+	config.Tracking.TrackPages = false
+	config.Page.PageID = target.ID
+
+	err := Run(context.Background(), config)
+	require.ErrorContains(t, err, "matched 2 files")
+	assert.Equal(t, 0, server.CountRequests(http.MethodPut, "/content/"+target.ID), "nothing is published")
+
+	config.Files = filepath.Join(dir, "a.md")
+	require.NoError(t, Run(context.Background(), config))
+	assert.Contains(t, server.Page(target.ID).Body, "First.")
 }
 
 // BenchmarkRunCompileOnly exercises the whole per-file loop in compile-only
@@ -400,16 +798,24 @@ func BenchmarkRunCompileOnly(b *testing.B) {
 			}
 
 			config := Config{
-				BaseURL:     "http://127.0.0.1:1",
-				Files:       filepath.Join(dir, "*.md"),
-				CompileOnly: true,
-				Features:    []string{"mention"},
-				Output:      io.Discard,
+				PublishConfig: PublishConfig{
+					Mode: ModeConfig{
+						CompileOnly: true,
+					},
+					Rendering: RenderingConfig{
+						Features: []string{"mention"},
+					},
+					Output: io.Discard,
+				},
+				Files: filepath.Join(dir, "*.md"),
+				Connection: ConnectionConfig{
+					BaseURL: "http://127.0.0.1:1",
+				},
 			}
 
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := Run(config); err != nil {
+				if err := Run(context.Background(), config); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -417,99 +823,222 @@ func BenchmarkRunCompileOnly(b *testing.B) {
 	}
 }
 
-// TestFormatVersionMessage covers the round trip --changes-only depends on:
-// whatever formatVersionMessage writes must be readable by
-// readContentHash on the next run, or the page updates every time.
-func TestFormatVersionMessage(t *testing.T) {
-	const hash = "0123456789abcdef0123456789abcdef01234567"
+// A Publisher keeps a run's state across files, but each file's links are its
+// own: a link the first file left unresolved is not the second's failure.
+func TestPublisherChecksEachFilesLinks(t *testing.T) {
+	server, api, first, config := publisherFixture(t, "[x](ac:Missing)\n")
+	config.Links.CheckLinks = []string{"confluence"}
+	second := writeFile(t, filepath.Dir(first), "other.md", "<!-- Space: DOCS -->\n<!-- Title: Other -->\n\nBody.\n")
 
-	t.Run("hash leads so truncation cannot eat it", func(t *testing.T) {
-		// Confluence bounds the version message. With the tag appended, a long
-		// operator message pushed it past the limit and silently disabled
-		// change detection; leading with the tag costs the prose instead.
-		long := strings.Repeat("a very long commit subject ", 40)
-		got := formatVersionMessage(long, hash)
+	publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+	require.NoError(t, err)
+	defer publisher.Close()
 
-		assert.True(t, strings.HasPrefix(got, "[v"+hash+"]"),
-			"the fingerprint must come first")
+	_, err = publisher.Publish(context.Background(), first)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Missing")
 
-		for _, limit := range []int{255, 128, 64, 43} {
-			truncated := got
-			if len(truncated) > limit {
-				truncated = truncated[:limit]
-			}
-			matches := readContentHash(truncated)
-			assert.Equal(t, hash, matches, "hash must survive truncation at %d", limit)
-		}
-	})
+	var fileErr *FileError
+	require.ErrorAs(t, err, &fileErr, "an unresolved link is the file's failure")
+	assert.Equal(t, first, fileErr.File)
 
-	t.Run("empty operator message leaves no stray separator", func(t *testing.T) {
-		assert.Equal(t, "[v"+hash+"]", formatVersionMessage("", hash))
-	})
-
-	t.Run("operator message is preserved", func(t *testing.T) {
-		got := formatVersionMessage("published by CI", hash)
-		assert.Equal(t, "[v"+hash+"] published by CI", got)
-	})
-
-	t.Run("round trips through the reader", func(t *testing.T) {
-		for _, msg := range []string{"", "published by CI", "[brackets] and (parens)"} {
-			assert.Equal(t, hash, readContentHash(formatVersionMessage(msg, hash)),
-				"message %q must round trip", msg)
-		}
-	})
+	target, err := publisher.Publish(context.Background(), second)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	assert.NotNil(t, server.Page(target.ID))
 }
 
-// TestContentHashPatternReadsLegacyTrailingTag pins backward compatibility:
-// pages stamped by an older mark carry the tag at the end. If those stopped
-// matching, every page in every space would take one spurious update on the
-// first run after upgrading.
-func TestContentHashPatternReadsLegacyTrailingTag(t *testing.T) {
-	const hash = "89abcdef0123456789abcdef0123456789abcdef"
+// A Publisher's templates and page header outlive the context it was made
+// under: a user is looked up under the context Publish was given.
+func TestPublisherLooksUsersUpUnderPublishContext(t *testing.T) {
+	server, api, file, config := publisherFixture(t, "Ask @{Alice Example}.\n")
+	server.AddUser(confluencetest.User{AccountID: "acct-alice", FullName: "Alice Example"})
+	// Named by the document's title, so that the header's checks at load time
+	// do not look it up and leave it cached.
+	server.AddUser(confluencetest.User{AccountID: "acct-doc", FullName: "Doc"})
+	config.Rendering.PageHeader = writeFile(t, t.TempDir(), "header.html",
+		`<p>{{ with user .Title }}{{ .AccountID }}{{ end }}</p>`)
 
-	legacy := fmt.Sprintf("%s [v%s]", "published by CI", hash)
-	assert.Equal(t, hash, readContentHash(legacy),
-		"the old trailing format must still be recognised")
+	setup, cancel := context.WithCancel(context.Background())
+
+	publisher, err := NewPublisher(setup, api, config.PublishConfig)
+	require.NoError(t, err)
+	defer publisher.Close()
+
+	cancel()
+
+	target, err := publisher.Publish(context.Background(), file)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	body := server.Page(target.ID).Body
+	assert.Contains(t, body, `ri:account-id="acct-alice"`)
+	assert.Contains(t, body, `<p>acct-doc</p>`)
 }
 
-// TestContentHashPatternIgnoresNonHashes guards against a version message that
-// merely looks tag-shaped being read as a fingerprint.
-func TestContentHashPatternIgnoresNonHashes(t *testing.T) {
-	for _, msg := range []string{
-		"[v123]", // too short
-		"[vZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ]", // not hex
-		"[v0123456789abcdef0123456789abcdef0123456]",  // 39 chars
-		"no tag at all",
-	} {
-		assert.Empty(t, readContentHash(msg),
-			"%q must not be read as a fingerprint", msg)
+// The merman engine's "experimental" warning is said once a publisher, not
+// once for each time its name is checked.
+func TestPublisherWarnsOfMermanOnce(t *testing.T) {
+	_, api, _, config := publisherFixture(t, "Body.\n")
+	config.Rendering.MermaidEngine = mermaid.EngineMerman
+
+	var err error
+	logged := captureLog(t, func() {
+		var publisher *Publisher
+		publisher, err = NewPublisher(context.Background(), api, config.PublishConfig)
+		publisher.Close()
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(logged, "experimental"))
+}
+
+// A Publisher that failed to be made is nil, and closing it is harmless, so
+// that a deferred Close cannot hide the error.
+func TestNilPublisherCloses(t *testing.T) {
+	var publisher *Publisher
+
+	assert.NotPanics(t, publisher.Close)
+}
+
+// A Publisher NewPublisher did not make, nil or zero, refuses to publish
+// rather than panicking, and closing it is harmless.
+func TestUnmadePublisherRefuses(t *testing.T) {
+	_, _, file, _ := publisherFixture(t, "Body.\n")
+
+	for name, publisher := range map[string]*Publisher{"nil": nil, "zero": {}} {
+		t.Run(name, func(t *testing.T) {
+			target, err := publisher.Publish(context.Background(), file)
+			require.ErrorIs(t, err, errNoPublisher)
+			assert.Nil(t, target)
+			assert.NotPanics(t, publisher.Close)
+		})
 	}
 }
 
-// TestReadContentHashIgnoresTagsInsideTheMessage pins the reason both patterns
-// are anchored.
-//
-// An operator's --version-message can itself contain something tag-shaped --
-// someone quoting a previous version message, most plausibly. An unanchored
-// search would find that copy first and prefer it over the real fingerprint at
-// the end. The result is only an update that was not needed, never a change
-// that was missed, but position is free information and discarding it makes
-// the wrong answer reachable for no benefit.
-func TestReadContentHashIgnoresTagsInsideTheMessage(t *testing.T) {
-	const real = "0123456789abcdef0123456789abcdef01234567"
-	const quoted = "89abcdef0123456789abcdef0123456789abcdef"
+// A closed Publisher refuses a file before Confluence is asked anything.
+func TestClosedPublisherRefuses(t *testing.T) {
+	server, api, file, config := publisherFixture(t, "Body.\n")
 
-	// A page still carrying the legacy trailing layout, whose operator message
-	// quotes an older tag.
-	legacy := fmt.Sprintf("re-publish of [v%s] [v%s]", quoted, real)
-	assert.Equal(t, real, readContentHash(legacy),
-		"the trailing fingerprint is the real one, not the quoted copy")
+	publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+	require.NoError(t, err)
+	publisher.Close()
+	publisher.Close()
 
-	// The layout mark writes now: its own tag leads, so it wins outright.
-	current := fmt.Sprintf("[v%s] re-publish of [v%s]", real, quoted)
-	assert.Equal(t, real, readContentHash(current))
+	server.ResetRequests()
 
-	// A tag that is neither leading nor trailing is not a fingerprint at all.
-	buried := fmt.Sprintf("see [v%s] for context", quoted)
-	assert.Empty(t, readContentHash(buried))
+	target, err := publisher.Publish(context.Background(), file)
+	require.ErrorIs(t, err, errNoPublisher)
+	assert.Nil(t, target)
+	assert.Empty(t, server.Requests())
+}
+
+// TestPublisherKeepsFoldersAcrossFiles: a Publisher remembers the folders it
+// resolved, so a second file in the same folder does not look it up again,
+// where a Publisher made afresh for each file does.
+func TestPublisherKeepsFoldersAcrossFiles(t *testing.T) {
+	server, api := docsSpace(t)
+	dir := t.TempDir()
+	first := writeFile(t, dir, "a.md", markdownInFolder("Manuals", "A"))
+	second := writeFile(t, dir, "b.md", markdownInFolder("Manuals", "B"))
+	third := writeFile(t, dir, "c.md", markdownInFolder("Manuals", "C"))
+	config := publishConfig(server.URL, first)
+
+	publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+	require.NoError(t, err)
+	defer publisher.Close()
+
+	_, err = publisher.Publish(context.Background(), first)
+	require.NoError(t, err)
+	require.Len(t, server.Folders(), 1)
+
+	// A folder is found by listing what is beneath its parent.
+	const lookup = "/direct-children"
+
+	server.ResetRequests()
+	_, err = publisher.Publish(context.Background(), second)
+	require.NoError(t, err)
+	assert.Zero(t, server.CountRequests("GET", lookup), "the Publisher does not look the folder up again")
+
+	server.ResetRequests()
+	_, err = publishOne(context.Background(), third, api, config.PublishConfig)
+	require.NoError(t, err)
+	assert.NotZero(t, server.CountRequests("GET", lookup), "a new Publisher starts without the folder")
+
+	assert.Len(t, server.Folders(), 1, "every file lands in the one folder")
+}
+
+// TestPublisherPublishesOneFileToAPageID: with Page.PageID every file would
+// publish over the one page, so a Publisher refuses a second file, as Run
+// does, and still takes the first one again.
+func TestPublisherPublishesOneFileToAPageID(t *testing.T) {
+	server, api, first, config := publisherFixture(t, "First.\n")
+	target := server.AddPage("DOCS", "Target", "page", "")
+	config.Page.PageID = target.ID
+	second := writeFile(t, filepath.Dir(first), "other.md", "<!-- Space: DOCS -->\n<!-- Title: Other -->\n\nSecond.\n")
+
+	publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+	require.NoError(t, err)
+	defer publisher.Close()
+
+	_, err = publisher.Publish(context.Background(), first)
+	require.NoError(t, err)
+	published := server.Page(target.ID).Body
+
+	_, err = publisher.Publish(context.Background(), second)
+	require.ErrorContains(t, err, "Page.PageID names one page")
+	assert.Equal(t, published, server.Page(target.ID).Body, "the page keeps the first file")
+
+	_, err = publisher.Publish(context.Background(), first)
+	require.NoError(t, err, "publishing the same file again is not a second file")
+
+	abs, err := filepath.Abs(first)
+	require.NoError(t, err)
+
+	_, err = publisher.Publish(context.Background(), abs)
+	require.NoError(t, err, "the same file spelled absolutely is not a second file")
+}
+
+// TestPublisherLeavesAPageIDToAFileThatReachesIt: a file that fails before
+// the page is reached has published nothing there, so the next file may.
+func TestPublisherLeavesAPageIDToAFileThatReachesIt(t *testing.T) {
+	server, api, first, config := publisherFixture(t, "First.\n")
+	target := server.AddPage("DOCS", "Target", "page", "")
+	config.Page.PageID = target.ID
+
+	publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+	require.NoError(t, err)
+	defer publisher.Close()
+
+	_, err = publisher.Publish(context.Background(), first+".typo")
+	require.Error(t, err)
+
+	_, err = publisher.Publish(context.Background(), first)
+	require.NoError(t, err)
+	assert.Contains(t, server.Page(target.ID).Body, "First.")
+}
+
+// TestPublisherKeepsAPageIDForAFileThatReachedIt: a file that fails once the
+// page is found may have put something of itself on it, so the page stays
+// its own; a dry run refuses the next file just as a real run would.
+func TestPublisherKeepsAPageIDForAFileThatReachedIt(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry run %v", dryRun), func(t *testing.T) {
+			server, api, first, config := publisherFixture(t, "<!-- Include: missing.md -->\n")
+			target := server.AddPage("DOCS", "Target", "page", "")
+			config.Page.PageID = target.ID
+			config.Mode.DryRun = dryRun
+			second := writeFile(t, filepath.Dir(first), "other.md", "<!-- Space: DOCS -->\n<!-- Title: Other -->\n\nSecond.\n")
+
+			publisher, err := NewPublisher(context.Background(), api, config.PublishConfig)
+			require.NoError(t, err)
+			defer publisher.Close()
+
+			_, err = publisher.Publish(context.Background(), first)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "Page.PageID")
+
+			_, err = publisher.Publish(context.Background(), second)
+			require.ErrorContains(t, err, "Page.PageID names one page")
+		})
+	}
 }

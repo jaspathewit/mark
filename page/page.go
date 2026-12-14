@@ -1,23 +1,27 @@
 package page
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/report"
 )
 
+// ResolvePage finds the page meta describes and its parent, creating the
+// parent's ancestry unless options.DryRun is set.
 func ResolvePage(
-	dryRun bool,
+	ctx context.Context,
 	api *confluence.API,
 	meta *metadata.Meta,
-	tracker AncestryTracker,
+	options AncestryOptions,
 ) (*confluence.PageInfo, *confluence.PageInfo, error) {
-	parent, page, _, err := resolvePage(dryRun, api, meta, tracker)
+	parent, page, _, err := resolvePage(ctx, api, meta, options)
 
 	return parent, page, err
 }
@@ -25,37 +29,51 @@ func ResolvePage(
 // PreviewPage is ResolvePage for a dry run that also has to say whether a real
 // run would move the page. Misplaced reports that the page found by title
 // failed the ancestry check, which is what has a real run move it from inside
-// ResolvePage; WouldMove takes it from there.
+// ResolvePage; WouldMove takes it from there. It is always a dry run, whatever
+// options.DryRun says.
 func PreviewPage(
+	ctx context.Context,
 	api *confluence.API,
 	meta *metadata.Meta,
-	tracker AncestryTracker,
+	options AncestryOptions,
 ) (parent, page *confluence.PageInfo, misplaced bool, err error) {
-	return resolvePage(true, api, meta, tracker)
+	options.DryRun = true
+
+	return resolvePage(ctx, api, meta, options)
 }
 
 func resolvePage(
-	dryRun bool,
+	ctx context.Context,
 	api *confluence.API,
 	meta *metadata.Meta,
-	tracker AncestryTracker,
+	options AncestryOptions,
 ) (*confluence.PageInfo, *confluence.PageInfo, bool, error) {
 	if meta == nil {
 		return nil, nil, false, fmt.Errorf("metadata is empty")
 	}
-	if len(meta.Folders) > 0 && !api.IsCloud() {
-		return nil, nil, false, fmt.Errorf("folder support is currently only available on Confluence Cloud")
+	if len(meta.Folders) > 0 {
+		// A probe cut short by a cancellation is reported as one: refusing the
+		// folders over it would name the wrong problem and hide the
+		// cancellation from errors.Is. Any other failure to identify the
+		// target is taken for "not Cloud".
+		isCloud, err := api.Cloud(ctx)
+		if confluence.IsCancellation(err) {
+			return nil, nil, false, fmt.Errorf("unable to tell whether folders are supported: %w", err)
+		}
+		if !isCloud {
+			return nil, nil, false, fmt.Errorf("folder support is currently only available on Confluence Cloud")
+		}
 	}
-	page, err := api.FindPage(meta.Space, meta.Title, meta.Type)
+	page, err := api.FindPage(ctx, meta.Space, meta.Title, confluence.ContentType(meta.Type))
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("error while finding page %q: %w", meta.Title, err)
 	}
 
-	if page != nil && len(meta.Folders) > 0 && len(meta.Parents) > 0 && offAnchor(api, meta.Space, page, meta.Parents) {
+	if page != nil && len(meta.Folders) > 0 && len(meta.Parents) > 0 && offAnchor(ctx, api, meta.Space, page, meta.Parents) {
 		if len(page.Ancestors) == 0 {
 			// The space home page, or a parentless page that cannot be told
 			// apart from it: not something to move into a folder.
-			log.Warn().Msgf(
+			options.Warnings.Add(report.WarningPlacement,
 				"page %q exists outside MARK_PARENTS %q and may be the space home page; leaving it where it is",
 				meta.Title,
 				strings.Join(meta.Parents, " > "),
@@ -67,7 +85,7 @@ func resolvePage(
 			// it. Dropping it here had the caller create one anyway, which
 			// Confluence refuses; kept, it is moved into its folder like any
 			// page that is not where its headers say.
-			log.Warn().Msgf(
+			options.Warnings.Add(report.WarningPlacement,
 				"page %q exists outside MARK_PARENTS %q; it will be moved under the folder hierarchy",
 				meta.Title,
 				strings.Join(meta.Parents, " > "),
@@ -76,7 +94,7 @@ func resolvePage(
 	}
 
 	if meta.Type == "blogpost" {
-		log.Info().
+		logctx.From(ctx).Info().
 			Msgf(
 				"blog post will be stored as: %s",
 				meta.Title,
@@ -89,9 +107,9 @@ func resolvePage(
 	// parent -- so a space that will not give one up is not a reason to refuse
 	// the document. Failing on it aborted every file in the space, including
 	// documents whose Parent headers never needed a home page at all.
-	homepage, err := api.FindHomePage(meta.Space)
+	homepage, err := api.FindHomePage(ctx, meta.Space)
 	if err != nil {
-		log.Debug().Err(err).Msgf(
+		logctx.From(ctx).Debug().Err(err).Msgf(
 			"no home page for space %q; publishing without comparing against one",
 			meta.Space,
 		)
@@ -120,19 +138,19 @@ func resolvePage(
 		// to meta.Folders would write into whatever spare capacity it has.
 		fullPath := slices.Concat(meta.Folders, meta.Parents, []string{meta.Title})
 
-		log.Debug().
+		logctx.From(ctx).Debug().
 			Msgf(
 				"resolving mixed hierarchy path: %s",
 				strings.Join(fullPath, ` > `),
 			)
 
 		parent, err = EnsureMixedAncestry(
-			dryRun,
+			ctx,
 			api,
-			tracker,
 			meta.Space,
 			meta.Folders,
 			meta.Parents,
+			options,
 		)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("can't create mixed folder/page ancestry tree: folders=%s, pages=%s: %w",
@@ -153,6 +171,7 @@ func resolvePage(
 
 		if len(ancestry) > 0 {
 			existing, err := ValidateAncestry(
+				ctx,
 				api,
 				meta.Space,
 				ancestry,
@@ -166,7 +185,7 @@ func resolvePage(
 				// page currently sits under. Refusing the publish leaves the two
 				// disagreeing and does nothing about it, so the page is moved
 				// where the headers ask once the new parent is resolved.
-				log.Info().Msgf(
+				logctx.From(ctx).Info().Msgf(
 					"page %q is not where its headers say; it will be moved: %s",
 					meta.Title, err,
 				)
@@ -174,7 +193,7 @@ func resolvePage(
 			}
 
 			if existing == nil {
-				log.Warn().
+				logctx.From(ctx).Warn().
 					Msgf(
 						"page %q is not found ",
 						// Index ancestry, not meta.Parents: the home title is
@@ -186,7 +205,7 @@ func resolvePage(
 
 			path := slices.Concat(meta.Parents, []string{meta.Title})
 
-			log.Debug().
+			logctx.From(ctx).Debug().
 				Msgf(
 					"resolving page path: ??? > %s",
 					strings.Join(path, ` > `),
@@ -194,11 +213,11 @@ func resolvePage(
 		}
 
 		parent, err = EnsureAncestry(
-			dryRun,
+			ctx,
 			api,
 			meta.Space,
 			meta.Parents,
-			tracker,
+			options,
 		)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("can't create ancestry tree %q: %w", strings.Join(meta.Parents, ` > `), err)
@@ -208,8 +227,8 @@ func resolvePage(
 		// than its headers declare passes validation today -- every declared
 		// parent is somewhere in its ancestry -- and moving those would tear up
 		// hierarchies nobody asked to change.
-		if misplaced && !dryRun && page != nil && parent != nil {
-			if err := EnsurePageUnderParent(api, page, parent.ID); err != nil {
+		if misplaced && !options.DryRun && page != nil && parent != nil {
+			if err := EnsurePageUnderParent(ctx, api, page, parent.ID); err != nil {
 				return nil, nil, false, err
 			}
 		}
@@ -233,13 +252,13 @@ func resolvePage(
 	}
 
 	if len(displayPath) > 0 {
-		log.Info().Msgf(
+		logctx.From(ctx).Info().Msgf(
 			"page will be stored under path: %s > %s",
 			strings.Join(displayPath, ` > `),
 			meta.Title,
 		)
 	} else {
-		log.Info().Msgf(
+		logctx.From(ctx).Info().Msgf(
 			"page will be stored at space root: %s",
 			meta.Title,
 		)

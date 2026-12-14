@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -26,12 +26,13 @@ func TestAttachmentFilenameAttributeIsEscaped(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
 			out, _, err := CompileMarkdown(
+				t.Context(),
 				[]byte("```d2 title "+tt.title+"\na -> b\n```\n"),
-				std, "test.md", types.MarkConfig{Features: []string{"d2"}, D2Scale: 1.0},
+				std, "test.md", Options{Browser: testBrowser, Features: []string{"d2"}, D2Scale: 1.0},
 			)
 			require.NoError(t, err)
 

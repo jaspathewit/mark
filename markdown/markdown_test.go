@@ -1,4 +1,4 @@
-package mark_test
+package markdown_test
 
 import (
 	"context"
@@ -11,13 +11,11 @@ import (
 	"strings"
 	"testing"
 
-	mark "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
-	"github.com/kovetskiy/mark/v16/util"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
-	"github.com/urfave/cli/v3"
 )
 
 func loadData(t *testing.T, filename, variant string) ([]byte, string, []byte) {
@@ -26,7 +24,7 @@ func loadData(t *testing.T, filename, variant string) ([]byte, string, []byte) {
 	testname := strings.TrimSuffix(basename, ".md")
 	htmlname := filepath.Join(filepath.Dir(filename), testname+variant+".html")
 
-	markdown, err := os.ReadFile(filename)
+	source, err := os.ReadFile(filename)
 	if err != nil {
 		panic(err)
 	}
@@ -35,7 +33,7 @@ func loadData(t *testing.T, filename, variant string) ([]byte, string, []byte) {
 		panic(err)
 	}
 
-	return markdown, htmlname, html
+	return source, htmlname, html
 }
 
 func TestCompileMarkdown(t *testing.T) {
@@ -54,33 +52,34 @@ func TestCompileMarkdown(t *testing.T) {
 	}
 
 	for _, filename := range testcases {
+		filename = filepath.ToSlash(filename) // the cases below compare slash paths
 		fmt.Printf("Testing: %v\n", filename)
-		lib, err := stdlib.New(nil)
+		lib, err := stdlib.New(context.Background(), nil)
 		if err != nil {
 			panic(err)
 		}
-		markdown, htmlname, html := loadData(t, filename, "")
+		source, htmlname, html := loadData(t, filename, "")
 
 		var body []byte
 		if filename == "testdata/frontmatter.md" {
 			var err error
-			_, body, err = metadata.ExtractMeta(markdown, "", false, false, "", nil, false, "", true)
+			_, body, err = metadata.ExtractMeta(source, metadata.ExtractOptions{FrontMatter: true})
 			if err != nil {
 				panic(err)
 			}
 		} else {
-			body = markdown
+			body = source
 		}
 
-		cfg := types.MarkConfig{
-			MermaidScale:  1.0,
-			D2Scale:       1.0,
-			DropFirstH1:   false,
-			StripNewlines: false,
-			Features:      []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
+		cfg := markdown.Options{
+			MermaidScale:    1.0,
+			D2Scale:         1.0,
+			DropH1:          false,
+			StripLinebreaks: false,
+			Features:        []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
 		}
 
-		actual, _, _ := mark.CompileMarkdown(body, lib, filename, cfg)
+		actual, _, _ := markdown.CompileMarkdown(t.Context(), body, lib, filename, cfg)
 		test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), filename+" vs "+htmlname)
 	}
 }
@@ -101,45 +100,46 @@ func TestCompileMarkdownDropH1(t *testing.T) {
 	}
 
 	for _, filename := range testcases {
-		lib, err := stdlib.New(nil)
+		filename = filepath.ToSlash(filename) // the cases below compare slash paths
+		lib, err := stdlib.New(context.Background(), nil)
 		if err != nil {
 			panic(err)
 		}
 		var variant string
 		switch filename {
-		case "testdata/quotes.md", "testdata/header.md", "testdata/admonitions.md", "testdata/plantuml.md", "testdata/codeblock-comments.md", "testdata/frontmatter.md", "testdata/heading-anchor-links.md", "testdata/heading-anchor-custom-ids.md":
+		case "testdata/quotes.md", "testdata/header.md", "testdata/admonitions.md", "testdata/admonitions-collapsed.md", "testdata/admonitions-collapsed-unsupported.md", "testdata/plantuml.md", "testdata/codeblock-comments.md", "testdata/frontmatter.md", "testdata/heading-anchor-links.md", "testdata/heading-anchor-custom-ids.md":
 			variant = "-droph1"
 		default:
 			variant = ""
 		}
-		markdown, htmlname, html := loadData(t, filename, variant)
+		source, htmlname, html := loadData(t, filename, variant)
 
 		var body []byte
 		if filename == "testdata/frontmatter.md" {
 			var err error
-			_, body, err = metadata.ExtractMeta(markdown, "", false, false, "", nil, false, "", true)
+			_, body, err = metadata.ExtractMeta(source, metadata.ExtractOptions{FrontMatter: true})
 			if err != nil {
 				panic(err)
 			}
 		} else {
-			body = markdown
+			body = source
 		}
 
-		cfg := types.MarkConfig{
-			MermaidScale:  1.0,
-			D2Scale:       1.0,
-			DropFirstH1:   true,
-			StripNewlines: false,
-			Features:      []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
+		cfg := markdown.Options{
+			MermaidScale:    1.0,
+			D2Scale:         1.0,
+			DropH1:          true,
+			StripLinebreaks: false,
+			Features:        []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
 		}
 
-		actual, _, _ := mark.CompileMarkdown(body, lib, filename, cfg)
+		actual, _, _ := markdown.CompileMarkdown(t.Context(), body, lib, filename, cfg)
 		test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), filename+" vs "+htmlname)
 
 	}
 }
 
-func TestCompileMarkdownStripNewlines(t *testing.T) {
+func TestCompileMarkdownStripLinebreaks(t *testing.T) {
 	_, filename, _, _ := runtime.Caller(0)
 	dir := path.Join(path.Dir(filename), "..")
 	err := os.Chdir(dir)
@@ -155,40 +155,41 @@ func TestCompileMarkdownStripNewlines(t *testing.T) {
 	}
 
 	for _, filename := range testcases {
-		lib, err := stdlib.New(nil)
+		filename = filepath.ToSlash(filename) // the cases below compare slash paths
+		lib, err := stdlib.New(context.Background(), nil)
 		if err != nil {
 			panic(err)
 		}
 		var variant string
 		switch filename {
-		case "testdata/quotes.md", "testdata/codes.md", "testdata/newlines.md", "testdata/macro-include.md", "testdata/admonitions.md", "testdata/mention.md", "testdata/codeblock-comments.md", "testdata/heading-anchor-links.md", "testdata/heading-anchor-custom-ids.md":
+		case "testdata/quotes.md", "testdata/codes.md", "testdata/newlines.md", "testdata/macro-include.md", "testdata/admonitions.md", "testdata/admonitions-collapsed.md", "testdata/admonitions-collapsed-unsupported.md", "testdata/mention.md", "testdata/codeblock-comments.md", "testdata/heading-anchor-links.md", "testdata/heading-anchor-custom-ids.md":
 			variant = "-stripnewlines"
 		default:
 			variant = ""
 		}
 
-		markdown, htmlname, html := loadData(t, filename, variant)
+		source, htmlname, html := loadData(t, filename, variant)
 
 		var body []byte
 		if filename == "testdata/frontmatter.md" {
 			var err error
-			_, body, err = metadata.ExtractMeta(markdown, "", false, false, "", nil, false, "", true)
+			_, body, err = metadata.ExtractMeta(source, metadata.ExtractOptions{FrontMatter: true})
 			if err != nil {
 				panic(err)
 			}
 		} else {
-			body = markdown
+			body = source
 		}
 
-		cfg := types.MarkConfig{
-			MermaidScale:  1.0,
-			D2Scale:       1.0,
-			DropFirstH1:   false,
-			StripNewlines: true,
-			Features:      []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
+		cfg := markdown.Options{
+			MermaidScale:    1.0,
+			D2Scale:         1.0,
+			DropH1:          false,
+			StripLinebreaks: true,
+			Features:        []string{"mkdocsadmonitions", "mention", "plantuml", "frontmatter"},
 		}
 
-		actual, _, _ := mark.CompileMarkdown(body, lib, filename, cfg)
+		actual, _, _ := markdown.CompileMarkdown(t.Context(), body, lib, filename, cfg)
 		test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), filename+" vs "+htmlname)
 
 	}
@@ -204,22 +205,22 @@ func TestCompileMarkdownPlantumlOptIn(t *testing.T) {
 
 	test := assert.New(t)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
-	markdown, _, html := loadData(t, "testdata/plantuml.md", "-nofeature")
+	source, _, html := loadData(t, "testdata/plantuml.md", "-nofeature")
 
-	cfg := types.MarkConfig{
-		MermaidScale:  1.0,
-		D2Scale:       1.0,
-		DropFirstH1:   false,
-		StripNewlines: false,
-		Features:      []string{"mkdocsadmonitions", "mention"},
+	cfg := markdown.Options{
+		MermaidScale:    1.0,
+		D2Scale:         1.0,
+		DropH1:          false,
+		StripLinebreaks: false,
+		Features:        []string{"mkdocsadmonitions", "mention"},
 	}
 
-	actual, _, _ := mark.CompileMarkdown(markdown, lib, "testdata/plantuml.md", cfg)
+	actual, _, _ := markdown.CompileMarkdown(t.Context(), source, lib, "testdata/plantuml.md", cfg)
 	test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), "plantuml without feature should render as regular code block")
 }
 
@@ -233,23 +234,23 @@ func TestCompileMarkdownInlineLinkCard(t *testing.T) {
 
 	test := assert.New(t)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
 	const fixture = "testdata/inline-link-card.md"
-	markdown, htmlname, html := loadData(t, fixture, "-inlinecard")
+	source, htmlname, html := loadData(t, fixture, "-inlinecard")
 
-	cfg := types.MarkConfig{
-		MermaidScale:  1.0,
-		D2Scale:       1.0,
-		DropFirstH1:   false,
-		StripNewlines: false,
-		Features:      []string{"mkdocsadmonitions", "mention", "inline-link-card"},
+	cfg := markdown.Options{
+		MermaidScale:    1.0,
+		D2Scale:         1.0,
+		DropH1:          false,
+		StripLinebreaks: false,
+		Features:        []string{"mkdocsadmonitions", "mention", "inline-link-card"},
 	}
 
-	actual, _, _ := mark.CompileMarkdown(markdown, lib, fixture, cfg)
+	actual, _, _ := markdown.CompileMarkdown(t.Context(), source, lib, fixture, cfg)
 	test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), fixture+" vs "+htmlname)
 }
 
@@ -268,23 +269,23 @@ func TestCompileMarkdownEmoji(t *testing.T) {
 
 	test := assert.New(t)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
 	const fixture = "testdata/emoji.md"
-	markdown, htmlname, html := loadData(t, fixture, "-confluence")
+	source, htmlname, html := loadData(t, fixture, "-confluence")
 
-	cfg := types.MarkConfig{
-		MermaidScale:  1.0,
-		D2Scale:       1.0,
-		DropFirstH1:   false,
-		StripNewlines: false,
-		Features:      []string{"mkdocsadmonitions", "mention", "emoji"},
+	cfg := markdown.Options{
+		MermaidScale:    1.0,
+		D2Scale:         1.0,
+		DropH1:          false,
+		StripLinebreaks: false,
+		Features:        []string{"mkdocsadmonitions", "mention", "emoji"},
 	}
 
-	actual, _, _ := mark.CompileMarkdown(markdown, lib, fixture, cfg)
+	actual, _, _ := markdown.CompileMarkdown(t.Context(), source, lib, fixture, cfg)
 	test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), fixture+" vs "+htmlname)
 }
 
@@ -310,7 +311,7 @@ func TestCompileMarkdownMath(t *testing.T) {
 	tests := []struct {
 		name    string
 		variant string
-		format  string
+		format  imageformat.Format
 	}{
 		// The default, which needs the same browser mermaid does.
 		{name: "png", variant: "-png", format: ""},
@@ -321,25 +322,26 @@ func TestCompileMarkdownMath(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			test := assert.New(t)
 
-			lib, err := stdlib.New(nil)
+			lib, err := stdlib.New(context.Background(), nil)
 			if err != nil {
 				panic(err)
 			}
 
 			const fixture = "testdata/math.md"
-			markdown, htmlname, html := loadData(t, fixture, tt.variant)
+			source, htmlname, html := loadData(t, fixture, tt.variant)
 
-			cfg := types.MarkConfig{
-				MermaidScale:  1.0,
-				D2Scale:       1.0,
-				MathScale:     2.0,
-				MathFormat:    tt.format,
-				DropFirstH1:   false,
-				StripNewlines: false,
-				Features:      []string{"mkdocsadmonitions", "mention", "math"},
+			cfg := markdown.Options{
+				MermaidScale:    1.0,
+				D2Scale:         1.0,
+				MathScale:       2.0,
+				MathOutput:      tt.format,
+				DropH1:          false,
+				StripLinebreaks: false,
+				Browser:         markdown.TestBrowser,
+				Features:        []string{"mkdocsadmonitions", "mention", "math"},
 			}
 
-			actual, _, _ := mark.CompileMarkdown(markdown, lib, fixture, cfg)
+			actual, _, _ := markdown.CompileMarkdown(t.Context(), source, lib, fixture, cfg)
 			test.EqualValues(strings.TrimSuffix(string(html), "\n"), strings.TrimSuffix(actual, "\n"), fixture+" vs "+htmlname)
 		})
 	}
@@ -354,14 +356,14 @@ func TestCompileMarkdownMath(t *testing.T) {
 // The check is the rendered height. A two-row matrix is taller than a one-row
 // matrix; if the separator had been eaten, the two would render alike.
 func TestCompileMarkdownMathPreservesEscapes(t *testing.T) {
-	render := func(t *testing.T, markdown string) (string, int) {
+	render := func(t *testing.T, source string) (string, int) {
 		t.Helper()
 
-		lib, err := stdlib.New(nil)
+		lib, err := stdlib.New(context.Background(), nil)
 		assert.NoError(t, err)
 
-		actual, attachments, err := mark.CompileMarkdown([]byte(markdown), lib, "testdata/math.md",
-			types.MarkConfig{Features: []string{"math"}})
+		actual, attachments, err := markdown.CompileMarkdown(t.Context(), []byte(source), lib, "testdata/math.md",
+			markdown.Options{Browser: markdown.TestBrowser, Features: []string{"math"}})
 		assert.NoError(t, err)
 
 		if !assert.Len(t, attachments, 1) {
@@ -381,57 +383,22 @@ func TestCompileMarkdownMathPreservesEscapes(t *testing.T) {
 	assert.Greater(t, twoRows, oneRow, "the second row has to be rendered, not swallowed with its separator")
 }
 
-func TestContinueOnError(t *testing.T) {
-	cmd := &cli.Command{
-		Name:                  "temp-mark",
-		Usage:                 "test usage",
-		Description:           "mark unit tests",
-		Version:               "TEST-VERSION",
-		Flags:                 util.Flags,
-		EnableShellCompletion: true,
-		HideHelpCommand:       true,
-		Action:                util.RunMark,
-	}
-
-	// The fixtures live in the repo root's testdata, not this package's
-	// directory. Deriving the path from this file rather than the working
-	// directory keeps the test independent of whether another test in the
-	// package has already chdir'd: run on its own, a relative glob matched
-	// nothing and the command failed with "no files matched" instead of the
-	// partial-failure error being asserted.
-	_, thisFile, _, _ := runtime.Caller(0)
-	repoRoot := path.Join(path.Dir(thisFile), "..")
-	filePath := filepath.Join(repoRoot, "testdata", "batch-tests", "*.md")
-	argList := []string{
-		"",
-		"--log-level", "INFO",
-		"--compile-only",
-		"--continue-on-error",
-		"--files", filePath,
-	}
-
-	err := cmd.Run(context.TODO(), argList)
-	// --continue-on-error processes all files even when some fail, but still
-	// returns an error to allow callers/CI to detect partial failures.
-	assert.Error(t, err, "App should report partial failure when continue-on-error is enabled and some files fail")
-	assert.ErrorContains(t, err, "one or more files failed to process")
-}
-
 // TestDetailsIsNotOptional: <details> is converted whatever --features says.
 // The storage format cannot carry the tag, so the alternative was never a
 // working page -- and the feature name is still accepted, since nothing
 // validates the list.
 func TestDetailsIsNotOptional(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	markdown := []byte(`<details>
+	source := []byte(`<details>
 <summary>Summary Text</summary>
 Some content
 </details>`)
 
 	for _, features := range [][]string{nil, {"mermaid", "mention"}, {"details"}} {
-		actual, _, err := mark.CompileMarkdown(
-			markdown, lib, "testdata/test.md", types.MarkConfig{Features: features},
+		actual, _, err := markdown.CompileMarkdown(
+			t.Context(),
+			source, lib, "testdata/test.md", markdown.Options{Features: features},
 		)
 		assert.NoError(t, err)
 		assert.Contains(t, actual, `<ac:structured-macro ac:name="expand">`, features)
@@ -444,13 +411,14 @@ Some content
 // TestHTMLImgTagIsNotOptional: an <img> is a void tag, so leaving it as written
 // is not a page without a picture but a body Confluence rejects outright.
 func TestHTMLImgTagIsNotOptional(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	markdown := []byte(`<img src="https://example.com/image.png" width="300" alt="Test Image">`)
+	source := []byte(`<img src="https://example.com/image.png" width="300" alt="Test Image">`)
 
 	for _, features := range [][]string{nil, {"mermaid", "mention"}, {"html-img-tag"}} {
-		actual, _, err := mark.CompileMarkdown(
-			markdown, lib, "testdata/test.md", types.MarkConfig{Features: features},
+		actual, _, err := markdown.CompileMarkdown(
+			t.Context(),
+			source, lib, "testdata/test.md", markdown.Options{Features: features},
 		)
 		assert.NoError(t, err)
 		assert.Contains(t, actual, `<ac:image`, features)
@@ -460,24 +428,24 @@ func TestHTMLImgTagIsNotOptional(t *testing.T) {
 }
 
 func TestDateFeature(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	markdown := []byte(`Release on @date(2026-07-27) or <time datetime="2026-12-31">Dec 31</time>.`)
+	source := []byte(`Release on @date(2026-07-27) or <time datetime="2026-12-31">Dec 31</time>.`)
 
 	// 1. With date feature enabled
-	cfgEnabled := types.MarkConfig{
+	cfgEnabled := markdown.Options{
 		Features: []string{"date"},
 	}
-	actualEnabled, _, err := mark.CompileMarkdown(markdown, lib, "testdata/test.md", cfgEnabled)
+	actualEnabled, _, err := markdown.CompileMarkdown(t.Context(), source, lib, "testdata/test.md", cfgEnabled)
 	assert.NoError(t, err)
 	assert.Contains(t, actualEnabled, `<time datetime="2026-07-27" />`)
 	assert.Contains(t, actualEnabled, `<time datetime="2026-12-31" />`)
 
 	// 2. Without date feature enabled
-	cfgDisabled := types.MarkConfig{
+	cfgDisabled := markdown.Options{
 		Features: []string{"mermaid", "mention"},
 	}
-	actualDisabled, _, err := mark.CompileMarkdown(markdown, lib, "testdata/test.md", cfgDisabled)
+	actualDisabled, _, err := markdown.CompileMarkdown(t.Context(), source, lib, "testdata/test.md", cfgDisabled)
 	assert.NoError(t, err)
 	assert.NotContains(t, actualDisabled, `<time datetime="2026-07-27" />`)
 }
@@ -492,12 +460,12 @@ func TestDateFeature(t *testing.T) {
 func TestCompileMarkdownResolveLinkError(t *testing.T) {
 	test := assert.New(t)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
-	cfg := types.MarkConfig{
+	cfg := markdown.Options{
 		MermaidScale: 1.0,
 		D2Scale:      1.0,
 		ResolveLink: func(target, text string) (string, error) {
@@ -505,7 +473,8 @@ func TestCompileMarkdownResolveLinkError(t *testing.T) {
 		},
 	}
 
-	_, _, err = mark.CompileMarkdown(
+	_, _, err = markdown.CompileMarkdown(
+		t.Context(),
 		[]byte("[a link](./other.md)\n"), lib, "testdata/x.md", cfg,
 	)
 	test.Error(err)
@@ -518,13 +487,13 @@ func TestCompileMarkdownResolveLinkError(t *testing.T) {
 func TestCompileMarkdownResolveLinkSkipsCode(t *testing.T) {
 	test := assert.New(t)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
 	var asked []string
-	cfg := types.MarkConfig{
+	cfg := markdown.Options{
 		MermaidScale: 1.0,
 		D2Scale:      1.0,
 		ResolveLink: func(target, text string) (string, error) {
@@ -533,14 +502,14 @@ func TestCompileMarkdownResolveLinkSkipsCode(t *testing.T) {
 		},
 	}
 
-	markdown := []byte("" +
+	source := []byte("" +
 		"[real](./real.md)\n\n" +
 		"`[code span](./span.md)`\n\n" +
 		"```\n[fenced](./fenced.md)\n```\n\n" +
 		"    [indented](./indented.md)\n",
 	)
 
-	_, _, err = mark.CompileMarkdown(markdown, lib, "testdata/x.md", cfg)
+	_, _, err = markdown.CompileMarkdown(t.Context(), source, lib, "testdata/x.md", cfg)
 	test.NoError(err)
 	test.Equal([]string{"./real.md"}, asked)
 }
@@ -550,13 +519,13 @@ func TestCompileMarkdownResolveLinkSkipsCode(t *testing.T) {
 // an image's destination is read. An ac: link is passed as written, since the
 // renderer takes its title from the destination as written.
 func TestCompileMarkdownResolveLinkDecodesDestination(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	if err != nil {
 		panic(err)
 	}
 
 	var asked []string
-	cfg := types.MarkConfig{
+	cfg := markdown.Options{
 		MermaidScale: 1.0,
 		D2Scale:      1.0,
 		ResolveLink: func(target, text string) (string, error) {
@@ -565,10 +534,10 @@ func TestCompileMarkdownResolveLinkDecodesDestination(t *testing.T) {
 		},
 	}
 
-	markdown := []byte("[a](other%20page.md) [b](other\\_page.md) " +
+	source := []byte("[a](other%20page.md) [b](other\\_page.md) " +
 		"[c](<other page.md>) [d](a&amp;b.md) [e](ac:AT&amp;T)\n")
 
-	_, _, err = mark.CompileMarkdown(markdown, lib, "testdata/x.md", cfg)
+	_, _, err = markdown.CompileMarkdown(t.Context(), source, lib, "testdata/x.md", cfg)
 	assert.NoError(t, err)
 	assert.Equal(t, []string{
 		"other%20page.md", "other_page.md", "other page.md", "a&b.md", "ac:AT&amp;T",

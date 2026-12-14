@@ -2,18 +2,17 @@ package transformer
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"text/template"
 
-	"github.com/kovetskiy/mark/v16/includes"
-	cparser "github.com/kovetskiy/mark/v16/parser"
-	"github.com/rs/zerolog/log"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/text"
-	"github.com/yuin/goldmark/util"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/includes"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/report"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/text"
 )
 
 // IncludeTransformer transforms <!-- Include: ... --> directives in the Goldmark AST
@@ -22,8 +21,16 @@ type IncludeTransformer struct {
 	FilePath    string
 	BaseDir     string
 	IncludePath string
-	Templates   *template.Template
-	Err         error
+	// Root is where BaseDir is; the zero Root is the disk.
+	Root      attachment.Root
+	Templates *template.Template
+	Err       error
+	// Context is the context the transformer expands in, whose zerolog
+	// logger it logs to; nil is context.Background.
+	Context context.Context
+	// Warnings collects what is worth saying about the includes expanded;
+	// nil only logs it.
+	Warnings *report.Warnings
 }
 
 // NewIncludeTransformer creates a new IncludeTransformer instance.
@@ -44,6 +51,15 @@ func (t *IncludeTransformer) GetError() error {
 	return t.Err
 }
 
+// context is t.Context, or context.Background for a transformer given none.
+func (t *IncludeTransformer) context() context.Context {
+	if t.Context == nil {
+		return context.Background()
+	}
+
+	return t.Context
+}
+
 // Transform implements the parser.ASTTransformer interface.
 func (t *IncludeTransformer) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
 	t.TransformWithModified(doc, reader, pc)
@@ -51,59 +67,10 @@ func (t *IncludeTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 
 // TransformWithModified transforms the AST and returns true if any modifications were made.
 func (t *IncludeTransformer) TransformWithModified(doc *ast.Document, reader text.Reader, pc parser.Context) bool {
-	type includeTarget struct {
-		startNode      ast.Node
-		nodesToRemove  []ast.Node
-		fullRawContent []byte
-		lineNum        int
-	}
+	targets := directiveNodes(doc, reader.Source(), func(raw []byte) bool {
+		dir, _ := includes.ParseIncludeDirective(raw)
 
-	var targets []includeTarget
-	visited := make(map[ast.Node]bool)
-
-	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering || visited[node] {
-			return ast.WalkContinue, nil
-		}
-
-		// A directive written as an example is not a directive. The span
-		// itself contributes nothing, and its children are skipped too or the
-		// walk simply finds the directive one level further down.
-		if node.Kind() == ast.KindCodeSpan {
-			return ast.WalkSkipChildren, nil
-		}
-
-		rawContent := ExtractDirectiveContent(node, reader.Source())
-
-		dir, _ := includes.ParseIncludeDirective(rawContent)
-		if dir != nil {
-			target := includeTarget{
-				startNode:      node,
-				nodesToRemove:  []ast.Node{node},
-				fullRawContent: rawContent,
-				lineNum:        getNodeLineNumber(node, reader.Source()),
-			}
-			visited[node] = true
-
-			if !bytes.Contains(rawContent, []byte("-->")) {
-				var combined bytes.Buffer
-				combined.Write(rawContent)
-				for sibling := node.NextSibling(); sibling != nil; sibling = sibling.NextSibling() {
-					sibContent := ExtractDirectiveContent(sibling, reader.Source())
-					combined.Write(sibContent)
-					target.nodesToRemove = append(target.nodesToRemove, sibling)
-					visited[sibling] = true
-					if bytes.Contains(sibContent, []byte("-->")) {
-						break
-					}
-				}
-				target.fullRawContent = combined.Bytes()
-			}
-
-			targets = append(targets, target)
-		}
-
-		return ast.WalkContinue, nil
+		return dir != nil
 	})
 
 	if len(targets) == 0 {
@@ -112,58 +79,37 @@ func (t *IncludeTransformer) TransformWithModified(doc *ast.Document, reader tex
 
 	modified := false
 	for _, target := range targets {
-		tmpl, expanded, _, err := includes.ProcessIncludes(t.BaseDir, t.IncludePath, target.fullRawContent, t.Templates)
+		tmpl, expanded, _, err := includes.ProcessIncludesInContext(t.context(), t.Root, t.BaseDir, t.IncludePath, target.raw, t.Templates, nil, t.Warnings)
 		if err != nil {
 			t.Err = err
-			log.Error().
+			logctx.From(t.context()).Error().
 				Str("file", t.FilePath).
-				Int("line", target.lineNum).
+				Int("line", target.line).
 				Err(err).
 				Msg("unable to process include")
 			return false
 		}
-		if bytes.Equal(expanded, target.fullRawContent) {
+		if bytes.Equal(expanded, target.raw) {
 			continue
 		}
 		t.Templates = tmpl
 
-		p := goldmark.New(
-			goldmark.WithParserOptions(
-				parser.WithInlineParsers(
-					util.Prioritized(cparser.NewConfluenceTagParser(), 99),
-				),
-			),
-			goldmark.WithRendererOptions(
-				html.WithUnsafe(),
-			),
-		).Parser()
-		subDoc := p.Parse(text.NewReader(expanded))
+		if target.node.Parent() == nil {
+			continue
+		}
+
+		subDoc := parseInPlaceOf(target.node, expanded)
 		if err := convertSegmentsToStrings(subDoc, expanded); err != nil {
-			t.Err = fmt.Errorf("unable to process include at line %d: %w", target.lineNum, err)
-			log.Error().
+			t.Err = fmt.Errorf("unable to process include at line %d: %w", target.line, err)
+			logctx.From(t.context()).Error().
 				Str("file", t.FilePath).
-				Int("line", target.lineNum).
+				Int("line", target.line).
 				Err(err).
 				Msg("unable to process include")
 			return false
 		}
 
-		parent := target.startNode.Parent()
-		if parent == nil {
-			continue
-		}
-
-		for subDoc.FirstChild() != nil {
-			child := subDoc.FirstChild()
-			subDoc.RemoveChild(subDoc, child)
-			parent.InsertBefore(parent, target.startNode, child)
-		}
-
-		for _, n := range target.nodesToRemove {
-			if n.Parent() != nil {
-				n.Parent().RemoveChild(n.Parent(), n)
-			}
-		}
+		replaceWith(target.node, subDoc)
 
 		modified = true
 	}

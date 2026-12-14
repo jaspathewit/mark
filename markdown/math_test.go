@@ -1,13 +1,13 @@
-package mark_test
+package markdown_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	mark "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -15,15 +15,15 @@ import (
 // compileMath compiles with the vector format, which every test that is not
 // about the format itself should use: it is the same storage format either way,
 // and it does not start a browser.
-func compileMath(t *testing.T, markdown string, features ...string) (string, []attachment.Attachment, error) {
+func compileMath(t *testing.T, source string, features ...string) (string, []attachment.Attachment, error) {
 	t.Helper()
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	return mark.CompileMarkdown([]byte(markdown), lib, "testdata/test.md", types.MarkConfig{
+	return markdown.CompileMarkdown(t.Context(), []byte(source), lib, "testdata/test.md", markdown.Options{
 		Features:   features,
-		MathFormat: "svg",
+		MathOutput: "svg",
 	})
 }
 
@@ -123,11 +123,11 @@ func TestMathDoesNotEatPrices(t *testing.T) {
 // browser mermaid already needs, so it is what a document gets unless it asks
 // for the vector picture instead.
 func TestMathPNGFormat(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	actual, attachments, err := mark.CompileMarkdown([]byte("An $E = mc^2$ formula.\n"), lib, "testdata/test.md",
-		types.MarkConfig{Features: []string{"math"}, MathScale: 2})
+	actual, attachments, err := markdown.CompileMarkdown(t.Context(), []byte("An $E = mc^2$ formula.\n"), lib, "testdata/test.md",
+		markdown.Options{Browser: markdown.TestBrowser, Features: []string{"math"}, MathScale: 2})
 	require.NoError(t, err)
 	assertWellFormed(t, actual)
 
@@ -143,11 +143,11 @@ func TestMathPNGFormat(t *testing.T) {
 // CLI rejects it up front; this is the second line of that check, for a caller
 // that reaches CompileMarkdown directly.
 func TestMathRejectsAnUnknownFormat(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	_, _, err = mark.CompileMarkdown([]byte("An $E = mc^2$ formula.\n"), lib, "testdata/test.md",
-		types.MarkConfig{Features: []string{"math"}, MathFormat: "jpeg"})
+	_, _, err = markdown.CompileMarkdown(t.Context(), []byte("An $E = mc^2$ formula.\n"), lib, "testdata/test.md",
+		markdown.Options{Features: []string{"math"}, MathOutput: "jpeg"})
 	require.Error(t, err)
 
 	assert.Contains(t, err.Error(), "jpeg")

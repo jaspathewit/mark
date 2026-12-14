@@ -1,9 +1,15 @@
 package chrome
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/kovetskiy/mark/v17/internal/lazy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,48 +115,216 @@ func TestRasterBoundsRefusalIsRecognisable(t *testing.T) {
 		"the sentinel is for errors.Is, not for the reader")
 }
 
-// TestContextReplacesADeadBrowser: chromedp cancels the very context it handed
+// TestStartReplacesADeadBrowser: chromedp cancels the very context it handed
 // back when it loses its connection to the browser, so once Chrome dies the
-// singleton is a context that is already done. It was handed out anyway, on a
-// nil check alone, and every render for the rest of the run failed with a bare
+// Browser holds a context that is already done. Handed out on a nil check
+// alone, every render for the rest of the run would fail with a bare
 //
 //	context canceled
 //
-// naming neither the browser nor the crash -- and it never came right, because
-// nothing ever started another one.
-func TestContextReplacesADeadBrowser(t *testing.T) {
-	t.Cleanup(Cleanup)
+// naming neither the browser nor the crash -- and it would never come right,
+// because nothing would start another one.
+func TestStartReplacesADeadBrowser(t *testing.T) {
+	browser := NewBrowser()
+	t.Cleanup(browser.Close)
 
-	first, err := Context()
+	first, err := browser.start(t.Context())
 	require.NoError(t, err)
-	require.NoError(t, first.Err())
+	require.NoError(t, first.ctx.Err())
 
 	// What losing the browser looks like from in here: the context is
-	// cancelled, and nothing tidies the singleton up, because whatever died did
-	// not go through Cleanup.
-	browserMutex.Lock()
-	browserCancel()
-	browserMutex.Unlock()
+	// cancelled, and nothing tidies the Browser up, because whatever died did
+	// not go through Close.
+	first.cancel()
 
-	require.Error(t, first.Err(), "the shared context is done")
+	require.Error(t, first.ctx.Err(), "the shared context is done")
 
-	second, err := Context()
+	second, err := browser.start(t.Context())
 	require.NoError(t, err)
 
-	assert.NoError(t, second.Err(), "a live browser rather than the dead one")
+	assert.NoError(t, second.ctx.Err(), "a live browser rather than the dead one")
 	assert.NotSame(t, first, second)
 }
 
-// TestContextReturnsTheSameLiveBrowser is the other half: a browser that is
+// TestStartReturnsTheSameLiveBrowser is the other half: a browser that is
 // still working is still shared, and is not relaunched per diagram.
-func TestContextReturnsTheSameLiveBrowser(t *testing.T) {
-	t.Cleanup(Cleanup)
+func TestStartReturnsTheSameLiveBrowser(t *testing.T) {
+	browser := NewBrowser()
+	t.Cleanup(browser.Close)
 
-	first, err := Context()
+	first, err := browser.start(t.Context())
 	require.NoError(t, err)
 
-	second, err := Context()
+	second, err := browser.start(t.Context())
 	require.NoError(t, err)
 
 	assert.Same(t, first, second)
+}
+
+func TestBrowserStartsOnlyWhenUsed(t *testing.T) {
+	browser := NewBrowser()
+	browser.Close()
+
+	_, started := browser.session.Peek()
+	assert.False(t, started, "closing a browser nothing used starts nothing")
+}
+
+func TestClosedBrowserRefusesToRender(t *testing.T) {
+	browser := NewBrowser()
+	browser.Close()
+
+	_, err := browser.start(t.Context())
+	assert.ErrorIs(t, err, errClosed)
+}
+
+// TestCloseStopsAStartingBrowser: Close during a launch ends the launch
+// rather than waiting out startupTimeout, and the render that asked for it
+// says the browser was closed.
+func TestCloseStopsAStartingBrowser(t *testing.T) {
+	browser := NewBrowser()
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := browser.start(context.Background())
+		got <- err
+	}()
+
+	// Long enough for chromedp to be launching Chrome, short of it being
+	// ready.
+	time.Sleep(20 * time.Millisecond)
+
+	began := time.Now()
+	browser.Close()
+	assert.Less(t, time.Since(began), 2*time.Second)
+
+	select {
+	case err := <-got:
+		// A launch fast enough to have finished before Close is fine too: it
+		// was then stopped by Close, and the render is refused all the same
+		// on its next start.
+		if err != nil {
+			assert.ErrorIs(t, err, errClosed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the start was not released by Close")
+	}
+}
+
+// TestRenderInterruptedByCloseSaysSo: Close cancels the context a render in
+// flight is using, and the failure that render returns should name Close
+// rather than read as a bare "context canceled".
+func TestRenderInterruptedByCloseSaysSo(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	running := &session{ctx: ctx, cancel: cancel}
+
+	browser := &Browser{session: lazy.New(func(context.Context) (*session, error) {
+		return running, nil
+	}, func(s *session) { s.cancel() }, errClosed)}
+
+	s, err := browser.start(t.Context())
+	require.NoError(t, err)
+
+	assert.Equal(t, context.DeadlineExceeded, browser.failed(s, context.DeadlineExceeded),
+		"a failure Close had no part in is returned as it is")
+
+	browser.Close()
+
+	err = browser.failed(s, context.Canceled)
+	require.ErrorIs(t, err, errClosed)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// TestZeroBrowser: a Browser made without NewBrowser works the same, and once
+// closed refuses to render rather than panicking.
+func TestZeroBrowser(t *testing.T) {
+	var browser Browser
+
+	browser.Close()
+
+	_, _, _, err := browser.PNGFromSVG(t.Context(), []byte("<svg/>"), "svg", 1)
+	require.ErrorIs(t, err, errClosed)
+}
+
+func TestNilBrowserSaysSo(t *testing.T) {
+	var browser *Browser
+
+	_, _, _, err := browser.PNGFromSVG(t.Context(), []byte("<svg/>"), "svg", 1)
+	assert.ErrorIs(t, err, ErrNoBrowser)
+
+	browser.Close()
+}
+
+// TestRenderStoppedByTheCaller: a render whose context has ended fails with
+// that, and the next one is drawn.
+func TestRenderStoppedByTheCaller(t *testing.T) {
+	browser := NewBrowser()
+	t.Cleanup(browser.Close)
+
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>`)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, _, err := browser.PNGFromSVG(ctx, svg, "document.querySelector('svg')", 1)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, width, _, err := browser.PNGFromSVG(t.Context(), svg, "document.querySelector('svg')", 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(20), width)
+}
+
+// TestConcurrentRendersEachGetTheirOwnPicture: every render navigates the
+// browser's one tab, so two at once could measure or capture the other's SVG.
+func TestConcurrentRendersEachGetTheirOwnPicture(t *testing.T) {
+	browser := NewBrowser()
+	t.Cleanup(browser.Close)
+
+	const renders = 8
+
+	var wg sync.WaitGroup
+
+	widths := make([]int64, renders)
+	errs := make([]error, renders)
+
+	for i := range renders {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			svg := fmt.Sprintf(
+				`<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="10"><rect width="100%%" height="100%%"/></svg>`,
+				20+10*i,
+			)
+			_, widths[i], _, errs[i] = browser.PNGFromSVG(t.Context(), []byte(svg), "document.querySelector('svg')", 1)
+		}()
+	}
+
+	wg.Wait()
+
+	for i := range renders {
+		require.NoError(t, errs[i])
+		assert.Equal(t, int64(20+10*i), widths[i], "render %d", i)
+	}
+}
+
+// TestStoppedByReportsTheCallersReason: the render's own context is cancelled
+// when the caller's ends, so chromedp answers a caller's deadline with
+// Canceled. What comes back is the caller's reason.
+func TestStoppedByReportsTheCallersReason(t *testing.T) {
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	err := stoppedBy(expired, fmt.Errorf("navigate: %w", context.Canceled))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, context.Canceled)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, stoppedBy(cancelled, errors.New("navigate failed")), context.Canceled)
+
+	// A render that failed while the caller still waited keeps its own error,
+	// the renderer's timeout among them.
+	timedOut := fmt.Errorf("navigate: %w", context.DeadlineExceeded)
+	require.Equal(t, timedOut, stoppedBy(t.Context(), timedOut))
 }

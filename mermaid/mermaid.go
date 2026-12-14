@@ -9,74 +9,133 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/chromedp/chromedp"
 	mermaid "github.com/dreampuf/mermaid.go"
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/chrome"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/chrome"
+	"github.com/kovetskiy/mark/v17/diagram"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/internal/lazy"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/rendercheck"
+	"github.com/rs/zerolog"
 	"golang.org/x/mod/semver"
+	"golang.org/x/net/html"
 )
+
+// errClosed is what an Engine answers once it has been closed.
+var errClosed = errors.New("the mermaid engine has been closed")
+
+// EngineKind names an engine a diagram can be drawn by.
+type EngineKind string
 
 // The engines a diagram can be drawn by.
 const (
 	// EngineChrome renders in a headless browser, which is what mark has always
 	// done and what mermaid.js itself is built for.
-	EngineChrome = "chrome"
+	EngineChrome EngineKind = "chrome"
 
 	// EngineMerman shells out to the merman CLI, which lays a diagram out
 	// natively and needs no browser at all. Experimental: it is a reimplementation
 	// rather than mermaid.js, so a diagram may come out differently or not at
 	// all, and the ones it cannot draw are not the ones anybody has written down.
-	EngineMerman = "merman"
+	EngineMerman EngineKind = "merman"
 )
 
-var (
-	mermaidEngine mermaid.Renderer
-	mermaidKind   = EngineChrome
-	mermaidMutex  sync.Mutex
-)
-
-// UseEngine chooses what diagrams are drawn by, for the rest of the run.
+// Engine draws a run's diagrams, with the engine kind it was created for. The
+// renderer behind it is started by the first diagram, so a run that draws none
+// launches nothing, and is shared by every diagram after that.
 //
-// Set once, before anything is published, because the engine is built lazily
-// and shared: a diagram already drawn is not drawn again to match. Changing it
-// closes whatever was open, so that a run cannot end up with two.
-func UseEngine(kind string) error {
+// Whoever creates one closes it. It is safe for concurrent use; a nil Engine
+// refuses to draw. The zero value is ready to use, as an EngineChrome.
+type Engine struct {
+	kind EngineKind
+
+	// logger is the one NewEngineContext's ctx carried, nil for the global
+	// one. The renderer starts on the first diagram, under a context of its
+	// own that Close cancels, so it is handed the logger from here.
+	logger *zerolog.Logger
+
+	once     sync.Once
+	renderer *lazy.Lazy[mermaid.Renderer]
+
+	// extraOptions follow mark's own when the browser is launched; for tests.
+	extraOptions []chromedp.ExecAllocatorOption
+}
+
+// ErrNoEngine is what drawing asks of a nil *Engine: the caller drew a diagram
+// without giving it an engine to draw with.
+var ErrNoEngine = errors.New("no mermaid engine to render with")
+
+// NewEngine returns an Engine of the kind named, EngineChrome when empty,
+// without starting it.
+func NewEngine(kind EngineKind) (*Engine, error) {
+	return NewEngineContext(context.Background(), kind)
+}
+
+// NewEngineContext is NewEngine logging to the zerolog logger ctx carries, as
+// does the renderer it starts on the first diagram; NewEngine logs to the
+// global one.
+func NewEngineContext(ctx context.Context, kind EngineKind) (*Engine, error) {
+	if err := CheckEngine(kind); err != nil {
+		return nil, err
+	}
+
 	switch kind {
-	case "", EngineChrome:
+	case "":
 		kind = EngineChrome
 
 	case EngineMerman:
-		log.Warn().Msg(
+		logctx.From(ctx).Warn().Msg(
 			"the merman render engine is experimental: it is not mermaid.js, " +
 				"so a diagram may be drawn differently or not at all",
 		)
+	}
 
+	return &Engine{kind: kind, logger: logctx.Carried(ctx)}, nil
+}
+
+// renderers returns the engine's lazy renderer, making it on first use so that
+// the zero Engine works. One set beforehand, as tests do, is kept.
+func (e *Engine) renderers() *lazy.Lazy[mermaid.Renderer] {
+	e.once.Do(func() {
+		if e.renderer == nil {
+			e.renderer = lazy.New(e.start, mermaid.Renderer.Cancel, errClosed)
+		}
+	})
+
+	return e.renderer
+}
+
+// CheckEngine refuses an engine kind NewEngine would not know, without making
+// an Engine.
+func CheckEngine(kind EngineKind) error {
+	switch kind {
+	case "", EngineChrome, EngineMerman:
+		return nil
 	default:
 		return fmt.Errorf(
 			"unknown mermaid engine %q: expected %q or %q", kind, EngineChrome, EngineMerman,
 		)
 	}
+}
 
-	mermaidMutex.Lock()
-	defer mermaidMutex.Unlock()
-
-	if mermaidKind == kind {
-		return nil
+// Close shuts the renderer down for good, if one was started, and cancels one
+// still starting rather than waiting out its launch. Closing twice, or closing
+// nil, is harmless.
+func (e *Engine) Close() {
+	if e == nil {
+		return
 	}
 
-	if mermaidEngine != nil {
-		mermaidEngine.Cancel()
-		mermaidEngine = nil
-	}
-
-	mermaidKind = kind
-
-	return nil
+	e.renderers().Close()
 }
 
 // renderTimeout bounds a single diagram: the wait for any render already
@@ -109,30 +168,68 @@ const uncapDiagramWidth = `mermaid.initialize(Object.assign({startOnLoad: false}
 		.filter(([, section]) => section && typeof section === "object" && "useMaxWidth" in section)
 		.map(([name]) => [name, {useMaxWidth: false}]))))`
 
-func getMermaidEngine() (mermaid.Renderer, error) {
-	mermaidMutex.Lock()
-	defer mermaidMutex.Unlock()
+// startupTimeout bounds getting a browser ready to draw: the launch, which
+// chrome.Browser allows 90 seconds for, and loading the bundle, which
+// mermaid.go bounds by itself once the browser answers. Nothing bounds the
+// launch otherwise, so a browser that starts and then stops responding would
+// hold the first diagram until the engine is closed.
+var startupTimeout = 90*time.Second + mermaid.DefaultStartupTimeout
 
-	if mermaidEngine != nil {
-		return mermaidEngine, nil
+// browserEngine is the chrome renderer with the context it was launched under,
+// which is released when the renderer is stopped.
+type browserEngine struct {
+	*mermaid.RenderEngine
+	release context.CancelFunc
+}
+
+func (b *browserEngine) Cancel() {
+	b.RenderEngine.Cancel()
+	b.release()
+}
+
+// start launches the renderer of e's kind, to live as long as life, which
+// Close cancels.
+func (e *Engine) start(life context.Context) (mermaid.Renderer, error) {
+	if e.logger != nil {
+		life = e.logger.WithContext(life)
 	}
 
-	if mermaidKind == EngineMerman {
-		return startMerman()
+	if e.kind == EngineMerman {
+		return startMerman(life)
 	}
 
-	log.Debug().Msg("Setting up global Mermaid renderer")
+	logctx.From(life).Debug().Msg("Setting up Mermaid renderer")
+
+	// The context governs the engine's whole lifetime rather than just its
+	// startup, so it deliberately carries no deadline, which would close the
+	// browser mid-run. A launch that overruns is cancelled instead.
+	ctx, cancel := context.WithCancel(life)
+	timer := time.AfterFunc(startupTimeout, cancel)
+
 	// NewRenderEngine prepends chromedp.DefaultExecAllocatorOptions itself, so
 	// only the additional options are passed here. Without them Chrome fails to
 	// start wherever the sandbox is unavailable -- the same failure the d2
 	// renderer hits, since both drive Chrome through chromedp.
-	//
-	// The context governs the engine's whole lifetime rather than just its
-	// startup, so it deliberately carries no deadline: mermaid.go bounds loading
-	// the embedded bundle with DefaultStartupTimeout by itself, whereas a
-	// deadline here would close the browser mid-run.
-	engine, err := mermaid.NewRenderEngine(context.Background(), []string{uncapDiagramWidth}, chrome.AllocatorOptions()...)
+	engine, err := mermaid.NewRenderEngine(ctx, []string{uncapDiagramWidth},
+		slices.Concat(chrome.AllocatorOptions(), e.extraOptions)...)
+
+	if !timer.Stop() {
+		// An engine that finished starting just as the bound passed is on a
+		// cancelled context, so it is stopped rather than handed out.
+		if err == nil {
+			engine.Cancel()
+		}
+
+		return nil, fmt.Errorf(
+			"the browser for mermaid diagrams did not finish starting within %s, "+
+				"which usually means the machine is too loaded or too small to run it",
+			startupTimeout,
+		)
+	}
+
 	if err != nil {
+		cancel()
+
 		return nil, err
 	}
 
@@ -147,11 +244,10 @@ func getMermaidEngine() (mermaid.Renderer, error) {
 	// Chrome's own, and not on the Renderer interface: merman starts no browser,
 	// so it has nothing that can crash between diagrams.
 	engine.SetTargetCrashedHandler(func(err error) {
-		log.Error().Err(err).Msg("Chrome crashed while rendering Mermaid diagrams")
+		logctx.From(life).Error().Err(err).Msg("Chrome crashed while rendering Mermaid diagrams")
 	})
 
-	mermaidEngine = engine
-	return mermaidEngine, nil
+	return &browserEngine{RenderEngine: engine, release: cancel}, nil
 }
 
 // minimumMermanVersion is merman-version.txt as the binary carries it. Read
@@ -181,16 +277,16 @@ var MinimumMermanVersion = strings.TrimSpace(minimumMermanVersion)
 // word rather than refused: it is more likely a build of its own than an old
 // release, and refusing to publish over a version string nobody can parse would
 // be the wrong way round.
-func checkMermanVersion(version string) error {
+func checkMermanVersion(ctx context.Context, version string) error {
 	if version == "" {
-		log.Warn().Msg("merman did not say which version it is; drawing with it anyway")
+		logctx.From(ctx).Warn().Msg("merman did not say which version it is; drawing with it anyway")
 
 		return nil
 	}
 
 	reported := "v" + strings.TrimPrefix(version, "v")
 	if !semver.IsValid(reported) {
-		log.Warn().Msgf("merman reports version %q, which is not a version mark can compare; drawing with it anyway", version)
+		logctx.From(ctx).Warn().Msgf("merman reports version %q, which is not a version mark can compare; drawing with it anyway", version)
 
 		return nil
 	}
@@ -205,120 +301,132 @@ func checkMermanVersion(version string) error {
 	return nil
 }
 
-// startMerman builds the CLI-backed engine. Called with the mutex held.
+// startMerman builds the CLI-backed engine, to live as long as life.
 //
 // The binary is looked for and asked what it is while the engine is being
 // built, so a merman that is missing or too old is reported here -- naming the
 // setting that asked for it -- rather than as a diagram that would not draw.
-func startMerman() (mermaid.Renderer, error) {
-	log.Debug().Msg("Setting up global Mermaid renderer (merman)")
+func startMerman(life context.Context) (mermaid.Renderer, error) {
+	logctx.From(life).Debug().Msg("Setting up Mermaid renderer (merman)")
 
-	engine, err := mermaid.NewMermanEngine(context.Background())
+	engine, err := mermaid.NewMermanEngine(life)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"unable to start the merman render engine asked for by --mermaid-engine: %w", err,
 		)
 	}
 
-	if err := checkMermanVersion(engine.Version()); err != nil {
+	if err := checkMermanVersion(life, engine.Version()); err != nil {
 		engine.Cancel()
 
 		return nil, err
 	}
 
-	log.Debug().Msgf("merman %s, drawing mermaid %s", engine.Version(), engine.MermaidVersion())
+	logctx.From(life).Debug().Msgf("merman %s, drawing mermaid %s", engine.Version(), engine.MermaidVersion())
 
 	engine.SetRenderTimeout(renderTimeout)
 
-	mermaidEngine = engine
-
-	return mermaidEngine, nil
+	return engine, nil
 }
 
-// discardEngine drops engine from the global slot and closes it, so that the
-// next diagram launches a new one. It is a no-op when the slot has already
-// moved on, so that a second diagram failing against the same dead engine
-// cannot tear down the replacement the first one built.
-func discardEngine(engine mermaid.Renderer) {
-	mermaidMutex.Lock()
-	if mermaidEngine == engine {
-		mermaidEngine = nil
-	}
-	mermaidMutex.Unlock()
-
-	engine.Cancel()
-}
-
-// render runs one diagram through the shared engine, deciding from mermaid.go's
+// render runs one diagram through e's engine, deciding from mermaid.go's
 // sentinel errors whether the engine survived the failure and whether another
 // attempt is worth making. What to render with it is left to the caller, since
 // a PNG and an SVG differ in nothing else.
-func render(title string, once func(ctx context.Context, engine mermaid.Renderer) error) error {
+//
+// Unlike chrome.Browser, which discards its browser on any failed render, the
+// engine is kept when the render is cancelled or times out, since that aborts
+// only the render's own commands, and when the diagram is at fault. It is
+// discarded on a crash, or on a failure nothing explains.
+//
+// A failure is a *diagram.Error of the kind its case knows it to be.
+func (e *Engine) render(ctx context.Context, title string, once func(ctx context.Context, engine mermaid.Renderer) error) error {
+	// Before an engine is started, which launches a browser.
+	if ctx.Err() != nil {
+		return fmt.Errorf("mermaid rendering stopped: %w", context.Cause(ctx))
+	}
+
+	if e == nil {
+		return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindEngine, ErrNoEngine)
+	}
+
 	for attempt := 1; ; attempt++ {
-		engine, err := getMermaidEngine()
+		engine, err := e.renderers().Get(ctx)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return fmt.Errorf("mermaid rendering stopped: %w", err)
+			}
+
+			return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindEngine, err)
 		}
 
 		// The context bounds the wait for a turn on the engine's page as well as
 		// the render, which the engine's own timeout does not: that clock only
 		// starts once the render begins.
-		ctx, cancel := context.WithTimeout(context.Background(), renderTimeout)
-		err = once(ctx, engine)
+		renderCtx, cancel := context.WithTimeout(ctx, renderTimeout)
+		err = once(renderCtx, engine)
 		cancel()
+
+		kind, known := chrome.FailureKind(err)
 
 		switch {
 		case err == nil:
 			return nil
 
+		case ctx.Err() != nil:
+			// The caller stopped the render, which aborts only its in-flight
+			// commands, so the engine is kept, as it is after a timeout.
+			return fmt.Errorf("mermaid rendering stopped: %w", err)
+
 		case errors.Is(err, mermaid.ErrTargetCrashed), errors.Is(err, mermaid.ErrEngineClosed):
 			// Every later render on this engine fails the same way, so it is
 			// closed here and the next attempt gets a fresh browser. This is the
 			// one failure a retry can fix.
-			discardEngine(engine)
-			if attempt < renderAttempts {
-				log.Warn().Err(err).Msgf("Mermaid render engine died on %q, retrying with a new browser", title)
-				continue
+			err = e.renderers().Discard(engine, err)
+			if errors.Is(err, errClosed) || attempt >= renderAttempts {
+				return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindEngine, err)
 			}
-			return err
+			logctx.From(ctx).Warn().Err(err).Msgf("Mermaid render engine died on %q, retrying with a new browser", title)
 
-		case errors.Is(err, chrome.ErrRasterRefused):
+		case known && kind == diagram.KindRefused:
 			// Refused before the capture was asked for, so the browser never saw
 			// it and is kept; the same diagram would be refused again.
-			return err
+			return diagram.Wrap(ctx, diagram.Mermaid, title, kind, err)
 
 		case errors.Is(err, mermaid.ErrRenderException):
 			// The diagram is what failed, so the engine is still good and a
 			// retry would fail identically. mermaid.go keeps chrome's
 			// *runtime.ExceptionDetails in the chain, so the message already
 			// names the mermaid parse error.
-			return fmt.Errorf("invalid mermaid diagram: %w", err)
+			return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindInvalid,
+				fmt.Errorf("invalid mermaid diagram: %w", err))
 
 		case errors.Is(err, context.DeadlineExceeded):
 			// Cancelling a render only aborts its in-flight commands, so the
 			// engine stays usable and is kept for the next diagram. Retrying is
 			// not worth another renderTimeout on a diagram that has already
-			// shown it does not settle.
-			return fmt.Errorf("mermaid rendering timed out after %v: %w", renderTimeout, err)
+			// shown it does not settle. ctx has not ended, so the deadline is
+			// this diagram's own.
+			return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindTimeout,
+				fmt.Errorf("mermaid rendering timed out after %v: %w", renderTimeout, err))
 
 		default:
 			// An unclassified failure says nothing about whether the browser
 			// survived it, so it is discarded: starting the next diagram over is
 			// cheap next to producing a page with a diagram missing from it.
-			discardEngine(engine)
-			return err
+			return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindEngine, e.renderers().Discard(engine, err))
 		}
 	}
 }
 
-func renderPNG(title, diagram string, scale float64) ([]byte, *mermaid.BoxModel, error) {
+func (e *Engine) renderPNG(ctx context.Context, title, source string, scale float64) ([]byte, *mermaid.BoxModel, error) {
 	var (
 		pngBytes []byte
 		boxModel *mermaid.BoxModel
 	)
 
-	err := render(title, func(ctx context.Context, engine mermaid.Renderer) error {
-		// Measured before it is captured, as chrome.PNGFromSVG does for d2 and
+	err := e.render(ctx, title, func(ctx context.Context, engine mermaid.Renderer) error {
+		// Measured before it is captured, as chrome.Browser.PNGFromSVG does for d2 and
 		// math: a diagram's size comes from the document and is then multiplied
 		// by the scale, so a large diagram at a large scale asks the browser for
 		// a gigapixel screenshot, which it does not survive. mermaid.go draws
@@ -329,8 +437,8 @@ func renderPNG(title, diagram string, scale float64) ([]byte, *mermaid.BoxModel,
 		//
 		// Only for the browser engine: merman draws a PNG without one, so there
 		// is no browser for the capture to take down.
-		if _, inBrowser := engine.(*mermaid.RenderEngine); inBrowser {
-			svg, err := engine.RenderContext(ctx, diagram)
+		if _, inBrowser := engine.(*browserEngine); inBrowser {
+			svg, err := engine.RenderContext(ctx, source)
 			if err != nil {
 				return err
 			}
@@ -338,35 +446,110 @@ func renderPNG(title, diagram string, scale float64) ([]byte, *mermaid.BoxModel,
 			if err := checkPNGBounds(svg, scale); err != nil {
 				return err
 			}
+
+			// A label's <img> that the browser could not load is drawn as
+			// nothing, which would publish the picture without it.
+			if url := remoteLabelImage(svg); url != "" {
+				return remoteImageError(url,
+					"so a PNG would be published without it; "+
+						"give the image as a data: URL, or publish the diagram with --mermaid-output=svg",
+					nil)
+			}
 		}
 
 		var err error
-		pngBytes, boxModel, err = engine.RenderAsScaledPngContext(ctx, diagram, scale)
+		pngBytes, boxModel, err = engine.RenderAsScaledPngContext(ctx, source, scale)
 
 		return err
 	})
 
-	return pngBytes, boxModel, err
+	return pngBytes, boxModel, explainRemoteImage(ctx, title, source, err)
 }
 
 // renderSVG renders one diagram as the SVG the browser drew, rather than a
 // picture of it. bundle keeps the diagram's own source in the SVG's <desc>
 // element, which is what makes the drawing editable again from the attachment.
-func renderSVG(title, diagram string, bundle bool) (string, error) {
+func (e *Engine) renderSVG(ctx context.Context, title, source string, bundle bool) (string, error) {
 	var svg string
 
-	err := render(title, func(ctx context.Context, engine mermaid.Renderer) error {
+	err := e.render(ctx, title, func(ctx context.Context, engine mermaid.Renderer) error {
 		var err error
 		if bundle {
-			svg, err = engine.RenderContext(ctx, diagram, mermaid.WithBundle())
+			svg, err = engine.RenderContext(ctx, source, mermaid.WithBundle())
 		} else {
-			svg, err = engine.RenderContext(ctx, diagram)
+			svg, err = engine.RenderContext(ctx, source)
 		}
 
 		return err
 	})
 
-	return svg, err
+	return svg, explainRemoteImage(ctx, title, source, err)
+}
+
+// remoteImageShape finds the URL an image shape names with img:.
+var remoteImageShape = regexp.MustCompile(`(?i)\bimg\s*:\s*["']?(https?://[^"'\s>]+)`)
+
+// remoteLabelImage is the first http or https URL an <img> in the drawing
+// loads, or "". The drawing is read as markup, so a label that only says
+// "src=https://..." as text is not taken for one.
+func remoteLabelImage(svg string) string {
+	tokenizer := html.NewTokenizer(strings.NewReader(svg))
+
+	for {
+		switch tokenizer.Next() {
+		case html.ErrorToken:
+			return ""
+
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, hasAttributes := tokenizer.TagName()
+			if !strings.EqualFold(string(name), "img") {
+				continue
+			}
+
+			for hasAttributes {
+				var key, value []byte
+
+				key, value, hasAttributes = tokenizer.TagAttr()
+
+				src := strings.TrimSpace(string(value))
+				lower := strings.ToLower(src)
+				if strings.EqualFold(string(key), "src") &&
+					(strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) {
+					return src
+				}
+			}
+		}
+	}
+}
+
+// remoteImageError names the image a diagram could not draw and why, with
+// advice on what to do instead, wrapping cause when there is one.
+func remoteImageError(url, advice string, cause error) error {
+	if cause == nil {
+		return fmt.Errorf("the diagram shows the image at %s, and %w, %s", url, chrome.ErrNetworkUnavailable, advice)
+	}
+
+	return fmt.Errorf("the diagram shows the image at %s, and %w; %s: %w", url, chrome.ErrNetworkUnavailable, advice, cause)
+}
+
+// explainRemoteImage says why a diagram naming a remote image failed to draw.
+// mermaid.js reports an image shape whose image did not load only as an
+// EncodingError, one that "cannot be decoded", which looks like an invalid
+// diagram.
+func explainRemoteImage(ctx context.Context, title, source string, err error) error {
+	var failed *diagram.Error
+	if !errors.As(err, &failed) || !errors.Is(err, mermaid.ErrRenderException) ||
+		!strings.Contains(err.Error(), "EncodingError") {
+		return err
+	}
+
+	match := remoteImageShape.FindStringSubmatch(source)
+	if match == nil {
+		return err
+	}
+
+	return diagram.Wrap(ctx, diagram.Mermaid, title, diagram.KindRefused,
+		remoteImageError(match[1], "give the image as a data: URL instead", failed.Err))
 }
 
 // checkPNGBounds refuses a diagram whose PNG at scale would be larger than a
@@ -382,33 +565,44 @@ func checkPNGBounds(svg string, scale float64) error {
 // scale: the same size as the one --mermaid-scale defaults to.
 const defaultScale = 1.0
 
-// normaliseScale gives the zero value its meaning and refuses what is not a
-// scale. Zero is a caller that never set the field, and is drawn at the default
-// rather than at nothing. Everything else has to be a finite number above
-// zero: NaN fails every comparison, so a check written as "<= 0" lets it
-// through to the screenshot, and an infinite scale passes one outright.
-func normaliseScale(scale float64) (float64, error) {
-	switch {
-	case scale == 0:
-		return defaultScale, nil
-	case !(scale > 0) || math.IsInf(scale, 0):
-		return 0, fmt.Errorf(
-			"invalid mermaid scale %v: expected a finite number greater than 0, or 0 for the default", scale,
-		)
-	}
+// Options say how Render draws a diagram.
+type Options struct {
+	// Output is imageformat.PNG, the default when empty, or imageformat.SVG.
+	Output imageformat.Format
 
-	return scale, nil
+	// Scale multiplies a PNG's pixels, or the size the page displays an SVG
+	// at, leaving the file itself alone. Zero is the default.
+	Scale float64
+
+	// Bundle keeps an SVG diagram's source inside it, in its <desc> element,
+	// so that what was published can be opened and edited again without the
+	// document it came from. A PNG ignores it.
+	Bundle bool
 }
 
-func ProcessMermaidLocally(title string, mermaidDiagram []byte, scale float64) (attachment.Attachment, error) {
-	log.Debug().Msgf("Rendering: %q", title)
+// Render draws a diagram as an attachment named after title, or after its
+// checksum when title is empty. An SVG is one file at every zoom, and text
+// that stays text. A diagram that fails is a *diagram.Error.
+func (e *Engine) Render(ctx context.Context, title string, source []byte, options Options) (attachment.Attachment, error) {
+	switch options.Output {
+	case imageformat.PNG, "":
+		return e.renderPNGAttachment(ctx, title, source, options.Scale)
+	case imageformat.SVG:
+		return e.renderSVGAttachment(ctx, title, source, options.Bundle, options.Scale)
+	default:
+		return attachment.Attachment{}, fmt.Errorf("unknown mermaid output %q: expected png or svg", options.Output)
+	}
+}
 
-	scale, err := normaliseScale(scale)
+func (e *Engine) renderPNGAttachment(ctx context.Context, title string, mermaidDiagram []byte, scale float64) (attachment.Attachment, error) {
+	logctx.From(ctx).Debug().Msgf("Rendering: %q", title)
+
+	scale, err := rendercheck.ScaleOrDefault("mermaid", scale, defaultScale)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
 
-	pngBytes, boxModel, err := renderPNG(title, string(mermaidDiagram), scale)
+	pngBytes, boxModel, err := e.renderPNG(ctx, title, string(mermaidDiagram), scale)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
@@ -417,10 +611,10 @@ func ProcessMermaidLocally(title string, mermaidDiagram []byte, scale float64) (
 
 	binary.LittleEndian.PutUint64(scaleAsBytes, math.Float64bits(scale))
 
-	mermaidBytes := append(mermaidDiagram, scaleAsBytes...)
+	mermaidBytes := slices.Concat(mermaidDiagram, scaleAsBytes)
 
 	checkSum, err := attachment.GetChecksum(bytes.NewReader(mermaidBytes))
-	log.Debug().Msgf("Checksum: %q -> %s", title, checkSum)
+	logctx.From(ctx).Debug().Msgf("Checksum: %q -> %s", title, checkSum)
 
 	if err != nil {
 		return attachment.Attachment{}, err
@@ -443,29 +637,15 @@ func ProcessMermaidLocally(title string, mermaidDiagram []byte, scale float64) (
 	}, nil
 }
 
-// ProcessMermaidSVG publishes a diagram as the SVG it was drawn as: one file at
-// every zoom, and text that stays text. The scale multiplies the size the page
-// displays it at, and leaves the file itself alone.
-func ProcessMermaidSVG(title string, mermaidDiagram []byte, scale float64) (attachment.Attachment, error) {
-	return processMermaidSVG(title, mermaidDiagram, false, scale)
-}
+func (e *Engine) renderSVGAttachment(ctx context.Context, title string, mermaidDiagram []byte, bundle bool, scale float64) (attachment.Attachment, error) {
+	logctx.From(ctx).Debug().Msgf("Rendering SVG (bundle=%v): %q", bundle, title)
 
-// ProcessMermaidWithBundle does the same and keeps the diagram's source inside
-// the SVG, in its <desc> element, so that what was published can be opened and
-// edited again without the document it came from.
-func ProcessMermaidWithBundle(title string, mermaidDiagram []byte, scale float64) (attachment.Attachment, error) {
-	return processMermaidSVG(title, mermaidDiagram, true, scale)
-}
-
-func processMermaidSVG(title string, mermaidDiagram []byte, bundle bool, scale float64) (attachment.Attachment, error) {
-	log.Debug().Msgf("Rendering SVG (bundle=%v): %q", bundle, title)
-
-	scale, err := normaliseScale(scale)
+	scale, err := rendercheck.ScaleOrDefault("mermaid", scale, defaultScale)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
 
-	svg, err := renderSVG(title, string(mermaidDiagram), bundle)
+	svg, err := e.renderSVG(ctx, title, string(mermaidDiagram), bundle)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
@@ -474,12 +654,10 @@ func processMermaidSVG(title string, mermaidDiagram []byte, bundle bool, scale f
 	// PNG side: the same diagram published with and without its source is two
 	// different attachments, and a checksum taken over the diagram alone would
 	// call the second one unchanged and leave the first in place.
-	checksumInput := make([]byte, 0, len(mermaidDiagram)+1)
-	checksumInput = append(checksumInput, mermaidDiagram...)
-	checksumInput = append(checksumInput, boolByte(bundle))
+	checksumInput := slices.Concat(mermaidDiagram, []byte{boolByte(bundle)})
 
 	checkSum, err := attachment.GetChecksum(bytes.NewReader(checksumInput))
-	log.Debug().Msgf("Checksum: %q -> %s", title, checkSum)
+	logctx.From(ctx).Debug().Msgf("Checksum: %q -> %s", title, checkSum)
 
 	if err != nil {
 		return attachment.Attachment{}, err
@@ -609,14 +787,4 @@ func pixels(length float64) string {
 	}
 
 	return strconv.Itoa(int(math.Round(length)))
-}
-
-func Cleanup() {
-	mermaidMutex.Lock()
-	defer mermaidMutex.Unlock()
-
-	if mermaidEngine != nil {
-		mermaidEngine.Cancel()
-		mermaidEngine = nil
-	}
 }

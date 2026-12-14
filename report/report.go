@@ -10,29 +10,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
-
-	"github.com/kovetskiy/mark/v16/page"
 )
+
+// Format is a shape a run's outcome can be written in.
+type Format string
 
 // The shapes a run's outcome can be written in.
 const (
 	// FormatURL prints the address of each published page and nothing else,
 	// which is what mark has always printed.
-	FormatURL = "url"
+	FormatURL Format = "url"
 
 	// FormatJSON prints one object describing the whole run.
-	FormatJSON = "json"
+	FormatJSON Format = "json"
 
 	// FormatGitHub prints GitHub Actions workflow commands, which appear
 	// against the file they name in a pull request.
-	FormatGitHub = "github"
+	FormatGitHub Format = "github"
 )
 
 // ParseFormat reads the value given to --output-format.
-func ParseFormat(value string) (string, error) {
-	switch format := strings.ToLower(strings.TrimSpace(value)); format {
+func ParseFormat(value string) (Format, error) {
+	switch Format(strings.ToLower(strings.TrimSpace(value))) {
 	case "", FormatURL:
 		return FormatURL, nil
 	case FormatJSON:
@@ -47,23 +49,43 @@ func ParseFormat(value string) (string, error) {
 	}
 }
 
+// Status is what became of one document.
+type Status string
+
 // What became of one document.
 const (
-	StatusPublished = "published"
-	StatusUnchanged = "unchanged"
-	StatusSkipped   = "skipped"
-	StatusFailed    = "failed"
+	StatusPublished Status = "published"
+	StatusUnchanged Status = "unchanged"
+	StatusSkipped   Status = "skipped"
+	StatusFailed    Status = "failed"
 
 	// What a dry run that was also given --changes-only says a real run would
 	// do. A page it would leave alone is StatusUnchanged, as it is on a real run.
-	StatusWouldCreate = "would-create"
-	StatusWouldUpdate = "would-update"
+	StatusWouldCreate Status = "would-create"
+	StatusWouldUpdate Status = "would-update"
+
+	// What a run that publishes nothing and compares nothing says of a
+	// document it got through: StatusCompiled under --compile-only, and
+	// StatusWouldPublish under a --dry-run without --changes-only. Either
+	// carries the document's warnings, so a run without Confluence can
+	// report them, and the github format annotates those but writes nothing
+	// for the status itself, since nothing happened to a page.
+	StatusCompiled     Status = "compiled"
+	StatusWouldPublish Status = "would-publish"
 )
+
+// ReasonNotSynchronized is the Reason of a page skipped because its document
+// opted out of being published. The github format does not annotate it: the
+// author asked for it, so there is nothing in the pull request to look at.
+const ReasonNotSynchronized = "the document is not synchronized"
 
 // Page is one document's outcome.
 type Page struct {
-	File   string `json:"file"`
-	Status string `json:"status"`
+	File string `json:"file"`
+	// Source is the file the document was made from, when it is not File
+	// itself; see SetSources.
+	Source string `json:"source,omitempty"`
+	Status Status `json:"status"`
 	Space  string `json:"space,omitempty"`
 	Title  string `json:"title,omitempty"`
 	PageID string `json:"pageId,omitempty"`
@@ -75,25 +97,70 @@ type Page struct {
 	// the page.
 	Reason string `json:"reason,omitempty"`
 
-	// Warnings are what was wrong with a document that was published anyway --
-	// a link that does not resolve, when the run was told to warn about those
-	// rather than fail on them.
+	// Warnings are what was wrong with a document that was published anyway,
+	// or compiled or previewed without stopping, such as a link that does not
+	// resolve under --check-links-warn-only; WarningDetails gives each one's
+	// kind. Status, not Warnings, says whether anything was published.
 	//
 	// Kept apart from Reason because they do not say what became of the page:
 	// a document can carry them and still have published perfectly well, which
 	// is the whole reason for warning instead of failing.
 	Warnings []string `json:"warnings,omitempty"`
+
+	// WarningDetails are the same warnings, in the same order, each with its
+	// kind, file and line. When set, they are what the github format
+	// annotates.
+	WarningDetails []Warning `json:"warningDetails,omitempty"`
 }
 
 // Orphan is a tracked page whose document is gone, and what was done about it.
 type Orphan struct {
-	File   string `json:"file"`
+	File string `json:"file"`
+	// Source is the file the document was made from; see SetSources.
+	Source string `json:"source,omitempty"`
 	PageID string `json:"pageId,omitempty"`
 	Title  string `json:"title,omitempty"`
 
-	// Action is the --on-orphan action taken, one of the page.OnOrphan
-	// values; page.OnOrphanReport means the page was left where it is.
-	Action string `json:"action"`
+	// Action is the --on-orphan action taken, one of the OnOrphan values;
+	// OnOrphanReport means the page was left where it is.
+	Action OnOrphan `json:"action"`
+
+	// Reason says why a page --on-orphan asked to archive or delete was left
+	// where it is instead, with Action OnOrphanReport.
+	Reason string `json:"reason,omitempty"`
+}
+
+// OnOrphan is what to do about a page whose source file is gone.
+type OnOrphan string
+
+// What to do about a page whose source file is gone.
+const (
+	// OnOrphanReport says so and does nothing. It is the default.
+	OnOrphanReport OnOrphan = "report"
+
+	// OnOrphanArchive archives the page. Cloud only.
+	OnOrphanArchive OnOrphan = "archive"
+
+	// OnOrphanDelete moves the page to the trash, where a person can still
+	// change their mind.
+	OnOrphanDelete OnOrphan = "delete"
+)
+
+// ParseOnOrphan reads the value given to --on-orphan.
+func ParseOnOrphan(value string) (OnOrphan, error) {
+	switch OnOrphan(strings.ToLower(strings.TrimSpace(value))) {
+	case "", OnOrphanReport:
+		return OnOrphanReport, nil
+	case OnOrphanArchive:
+		return OnOrphanArchive, nil
+	case OnOrphanDelete:
+		return OnOrphanDelete, nil
+	default:
+		return "", fmt.Errorf(
+			"unknown --on-orphan value %q: expected %s, %s or %s",
+			value, OnOrphanReport, OnOrphanArchive, OnOrphanDelete,
+		)
+	}
 }
 
 // Report is everything a run has to say.
@@ -102,12 +169,69 @@ type Report struct {
 
 	Pages   []Page   `json:"pages"`
 	Orphans []Orphan `json:"orphans,omitempty"`
-	Errors  []string `json:"errors,omitempty"`
+
+	// Untracked are the spaces published to without a page manifest, whose
+	// mapping was not saved; see Untracked.
+	Untracked []Untracked `json:"untracked,omitempty"`
+
+	Errors []string `json:"errors,omitempty"`
+}
+
+// Untracked is a space a run published to without its page manifest, allowed
+// to by --manifest-page-optional (mark.TrackingConfig.ManifestPageOptional)
+// because the manifest page was missing there. Nothing was found through an
+// earlier mapping and none was saved: the page was still missing at the end of
+// the run, or by then held a mapping another run kept. A renamed document there
+// got a new page, no orphan was reported, and under --no-overwrite every
+// existing page was left alone, as it will be on every run until the page
+// holds this space's mapping.
+type Untracked struct {
+	Space string `json:"space"`
+	// ManifestPage is the title or id the manifest page was given as.
+	ManifestPage string `json:"manifestPage"`
+}
+
+// AddUntracked records a space published to without its page manifest.
+func (r *Report) AddUntracked(untracked Untracked) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.Untracked = append(r.Untracked, untracked)
 }
 
 // New returns an empty report.
 func New() *Report {
 	return &Report{}
+}
+
+// SetWarnings replaces the warnings of the document recorded for file, both
+// as messages and in full, for a warning found once the document's own
+// publish is over. A file with no page recorded is left alone.
+func (r *Report) SetWarnings(file string, warnings []Warning) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for i := range r.Pages {
+		if r.Pages[i].File != file {
+			continue
+		}
+
+		r.Pages[i].WarningDetails = slices.Clone(warnings)
+		r.Pages[i].Warnings = nil
+		for _, warning := range warnings {
+			r.Pages[i].Warnings = append(r.Pages[i].Warnings, warning.Message)
+		}
+
+		return
+	}
 }
 
 // AddPage records what became of a document.
@@ -135,7 +259,7 @@ func (r *Report) AddPage(page Page) {
 
 // StatusOf reports what the run last recorded for a document, or "" if it
 // recorded nothing about it.
-func (r *Report) StatusOf(file string) string {
+func (r *Report) StatusOf(file string) Status {
 	if r == nil {
 		return ""
 	}
@@ -176,12 +300,64 @@ func (r *Report) AddError(message string) {
 	r.Errors = append(r.Errors, message)
 }
 
+// SetSources sets the Source of each page, orphan and warning recorded so far
+// to what source returns for its File, which stays as it is. A result that is
+// empty or the File itself sets no source. A nil source changes nothing.
+func (r *Report) SetSources(source func(file string) string) {
+	if r == nil || source == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for i := range r.Pages {
+		r.Pages[i].Source = SourceOf(r.Pages[i].File, source)
+
+		for j := range r.Pages[i].WarningDetails {
+			if warning := &r.Pages[i].WarningDetails[j]; warning.File != "" {
+				warning.Source = SourceOf(warning.File, source)
+			}
+		}
+	}
+
+	for i := range r.Orphans {
+		r.Orphans[i].Source = SourceOf(r.Orphans[i].File, source)
+	}
+}
+
+// SourceOf is what source names for file, or empty when that is file itself
+// or source is nil, so that a Source is set only on a document made from
+// another file. It is the rule SetSources applies, for a caller naming the
+// source of something the report does not hold.
+func SourceOf(file string, source func(file string) string) string {
+	if source == nil {
+		return ""
+	}
+
+	if named := source(file); named != file {
+		return named
+	}
+
+	return ""
+}
+
+// annotated is the file a github annotation is made against: the source, when
+// there is one, since that is the file a pull request changes.
+func annotated(file, source string) string {
+	if source != "" {
+		return source
+	}
+
+	return file
+}
+
 // Write says what happened, in the requested shape.
 //
 // The url form writes as each page publishes rather than at the end, so it is
 // not written again here: repeating it would double every line of the output
 // mark has always produced.
-func (r *Report) Write(w io.Writer, format string) error {
+func (r *Report) Write(w io.Writer, format Format) error {
 	if r == nil {
 		return nil
 	}
@@ -206,36 +382,65 @@ func (r *Report) Write(w io.Writer, format string) error {
 
 func (r *Report) writeGitHub(w io.Writer) error {
 	for _, page := range r.Pages {
+		file := annotated(page.File, page.Source)
+
 		switch page.Status {
 		case StatusFailed:
-			if err := command(w, "error", page.File, page.Reason); err != nil {
+			if err := command(w, "error", file, 0, page.Reason); err != nil {
 				return err
 			}
 
 		case StatusSkipped:
-			if err := command(w, "warning", page.File, page.Reason); err != nil {
+			if page.Reason == ReasonNotSynchronized {
+				continue
+			}
+
+			if err := command(w, "warning", file, 0, page.Reason); err != nil {
 				return err
 			}
 
 		case StatusPublished:
-			if err := command(w, "notice", page.File,
+			if err := command(w, "notice", file, 0,
 				fmt.Sprintf("published %q to %s", page.Title, page.URL)); err != nil {
 				return err
 			}
 
 		case StatusWouldCreate, StatusWouldUpdate:
-			if err := command(w, "notice", page.File,
-				fmt.Sprintf("would %s %q", strings.TrimPrefix(page.Status, "would-"), page.Title)); err != nil {
+			if err := command(w, "notice", file, 0,
+				fmt.Sprintf("would %s %q", strings.TrimPrefix(string(page.Status), "would-"), page.Title)); err != nil {
 				return err
 			}
 		}
 
 		// Whatever became of the document. A warning is worth showing against
-		// a page that published and against one that was left unchanged, which
-		// has no line of its own at all -- the point of it is to be seen in the
-		// diff by somebody who is not reading the build log.
-		for _, warning := range page.Warnings {
-			if err := command(w, "warning", page.File, warning); err != nil {
+		// a page that published and against one that has no line of its own
+		// at all, such as one left unchanged or only compiled -- the point of
+		// it is to be seen in the diff by somebody who is not reading the
+		// build log.
+		details := page.WarningDetails
+		if len(details) == 0 {
+			for _, message := range page.Warnings {
+				details = append(details, Warning{Message: message})
+			}
+		}
+
+		for _, warning := range details {
+			// A warning names the file it is about, or is about the document;
+			// either way it goes to that file's source when there is one.
+			about, source := warning.File, warning.Source
+			if about == "" {
+				about, source = page.File, page.Source
+			}
+			at := annotated(about, source)
+
+			// A line of the file mark read says nothing about where in the
+			// source it came from.
+			line := warning.Line
+			if at != about {
+				line = 0
+			}
+
+			if err := command(w, "warning", at, line, warning.Message); err != nil {
 				return err
 			}
 		}
@@ -243,17 +448,29 @@ func (r *Report) writeGitHub(w io.Writer) error {
 
 	for _, orphan := range r.Orphans {
 		message := fmt.Sprintf("page %q has no source file", orphan.Title)
-		if orphan.Action != page.OnOrphanReport {
+		if orphan.Reason != "" {
+			message = fmt.Sprintf("page %q has no source file and is left alone: %s", orphan.Title, orphan.Reason)
+		} else if orphan.Action != OnOrphanReport {
 			message = fmt.Sprintf("page %q was %sd: its source file is gone", orphan.Title, orphan.Action)
 		}
 
-		if err := command(w, "warning", orphan.File, message); err != nil {
+		if err := command(w, "warning", annotated(orphan.File, orphan.Source), 0, message); err != nil {
+			return err
+		}
+	}
+
+	for _, space := range r.Untracked {
+		message := fmt.Sprintf(
+			"space %q was published untracked: no page mapping was saved on its manifest page %q",
+			space.Space, space.ManifestPage,
+		)
+		if err := command(w, "warning", "", 0, message); err != nil {
 			return err
 		}
 	}
 
 	for _, message := range r.Errors {
-		if err := command(w, "error", "", message); err != nil {
+		if err := command(w, "error", "", 0, message); err != nil {
 			return err
 		}
 	}
@@ -265,10 +482,13 @@ func (r *Report) writeGitHub(w io.Writer) error {
 //
 // The file is given as a property so that the annotation appears against that
 // file in a pull request, which is the whole reason for this format.
-func command(w io.Writer, level, file, message string) error {
+func command(w io.Writer, level, file string, line int, message string) error {
 	var properties string
 	if file != "" {
 		properties = " file=" + escapeProperty(file)
+		if line > 0 {
+			properties += fmt.Sprintf(",line=%d", line)
+		}
 	}
 
 	_, err := fmt.Fprintf(w, "::%s%s::%s\n", level, properties, escapeMessage(message))

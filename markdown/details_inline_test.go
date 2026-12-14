@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,10 +44,10 @@ func TestDetailsInlineContextsLiftSummaryToTitle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
-			out, _, err := CompileMarkdown([]byte(tt.input), std, "test.md", types.MarkConfig{
+			out, _, err := CompileMarkdown(t.Context(), []byte(tt.input), std, "test.md", Options{
 				Features: []string{"details"},
 			})
 			require.NoError(t, err)
@@ -64,12 +64,13 @@ func TestDetailsInlineContextsLiftSummaryToTitle(t *testing.T) {
 // A <details> with no summary must still produce a macro (without a title) and
 // must not swallow the surrounding inline content while looking for one.
 func TestDetailsInlineWithoutSummary(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	out, _, err := CompileMarkdown(
+		t.Context(),
 		[]byte("| A |\n|---|\n| before <details>body</details> after |\n"),
-		std, "test.md", types.MarkConfig{Features: []string{"details"}},
+		std, "test.md", Options{Features: []string{"details"}},
 	)
 	require.NoError(t, err)
 

@@ -1,78 +1,88 @@
 package page
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/report"
 )
 
 // ParentInfo represents either a page or folder parent
 type ParentInfo struct {
 	ID    string
 	Title string
-	Type  string // "page" or "folder"
+	Type  confluence.ContentType // confluence.ContentPage or ContentFolder
 }
 
-// Process-wide cache of folders created or found during a run, so that files
-// sharing a folder ancestry do not each re-resolve it.
+// FolderCache remembers the folders a run has created or found, so that files
+// sharing a folder ancestry do not each resolve it again.
 //
-// The mutex is not optional even though mark currently syncs files
-// sequentially: the map is package state, so a caller using the library from
-// more than one goroutine -- or any future move to parallel file processing --
-// would otherwise corrupt it, and an unsynchronised map write is a hard
-// runtime throw rather than a subtle wrong answer.
-var (
-	createdFolderCache = map[string]string{}
-	createdFolderMutex sync.RWMutex
-)
-
-// ResetFolderCache empties the folder cache.
+// It is keyed by space, parent and title, with no notion of which Confluence
+// it came from, so one cache serves one run: a second run, against another
+// instance even, would resolve folders to ids the first saw, and a folder
+// renamed or deleted in between would never be looked up again.
 //
-// The cache is package-level and keyed only by space, parent and title, with no
-// notion of which Confluence it came from. That is fine within one run and
-// wrong across two: Run is a public entry point, so a process can publish twice
-// -- to different instances, even -- and the second would resolve folders to
-// ids the first saw. It also means a folder renamed or deleted between runs is
-// never looked up again.
-//
-// Run calls this before it starts, so a run never inherits another's answers.
-func ResetFolderCache() {
-	createdFolderMutex.Lock()
-	defer createdFolderMutex.Unlock()
-	clear(createdFolderCache)
+// Safe for concurrent use, because an unsynchronised map write is a hard
+// runtime throw rather than a wrong answer. A nil cache remembers nothing.
+type FolderCache struct {
+	mu  sync.RWMutex
+	ids map[string]string
 }
 
+// NewFolderCache returns an empty cache, for one run. The zero value is one
+// too.
+func NewFolderCache() *FolderCache {
+	return &FolderCache{}
+}
+
+// folderCacheKey folds the space key's case, as Confluence reads it.
 func folderCacheKey(space, contextID, title string) string {
-	return space + "\x00" + contextID + "\x00" + title
+	return strings.ToLower(space) + "\x00" + contextID + "\x00" + title
 }
 
-func cacheFolder(space, contextID, title, id string) {
-	createdFolderMutex.Lock()
-	defer createdFolderMutex.Unlock()
-	createdFolderCache[folderCacheKey(space, contextID, title)] = id
+func (c *FolderCache) store(space, contextID, title, id string) {
+	if c == nil {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.ids == nil {
+		c.ids = map[string]string{}
+	}
+	c.ids[folderCacheKey(space, contextID, title)] = id
 }
 
-func cachedFolderID(space, contextID, title string) (string, bool) {
-	createdFolderMutex.RLock()
-	defer createdFolderMutex.RUnlock()
-	id, ok := createdFolderCache[folderCacheKey(space, contextID, title)]
+func (c *FolderCache) lookup(space, contextID, title string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	id, ok := c.ids[folderCacheKey(space, contextID, title)]
 	return id, ok
 }
 
-// resolveFolder finds the folder a title names, and may move one that an
-// earlier sync left at the space root.
+// resolveFolder finds the folder a title names, and with fromRoot may move one
+// that an earlier sync left at the space root.
 //
 // It takes dryRun because that move is a write, and it happens while the
 // ancestry is still being worked out -- long before the guard that decides
 // whether this run writes anything. A run that promises to write nothing was
 // reparenting a folder, and every page inside it with it.
 func resolveFolder(
+	ctx context.Context,
 	api *confluence.API,
-	dryRun bool,
+	dryRun, fromRoot bool,
 	space, title, underID string,
 	anchorPageID *string,
 ) (*confluence.FolderInfo, error) {
@@ -82,21 +92,21 @@ func resolveFolder(
 	var err error
 	switch {
 	case underID == "":
-		folder, err = api.FindRootFolder(space, title)
+		folder, err = api.FindRootFolder(ctx, space, title)
 	case underAnchor:
-		folder, err = api.FindChildFolder(underID, "page", title)
+		folder, err = api.FindChildFolder(ctx, underID, confluence.ContentPage, title)
 	default:
 		// Anything else beneath which a folder is looked for is a folder
 		// this resolution has already walked through.
-		folder, err = api.FindChildFolder(underID, "folder", title)
+		folder, err = api.FindChildFolder(ctx, underID, confluence.ContentFolder, title)
 	}
 	if err != nil || folder != nil {
 		return folder, err
 	}
 
 	// Top-level wiki folder may exist at space root from an earlier sync; move it under MARK_PARENTS.
-	if underAnchor {
-		folder, err = api.FindRootFolder(space, title)
+	if underAnchor && fromRoot {
+		folder, err = api.FindRootFolder(ctx, space, title)
 		if err != nil || folder == nil {
 			return folder, err
 		}
@@ -105,17 +115,17 @@ func resolveFolder(
 				// Reported rather than done, and the folder is given back as it
 				// actually is: saying where it would end up is the dry run's
 				// job, and moving it there is not.
-				log.Info().Msgf(
+				logctx.From(ctx).Info().Msgf(
 					"folder %q would be moved under the page named by --parents", title,
 				)
 
 				return folder, nil
 			}
 
-			if err := api.MoveContentAppend(folder.ID, *anchorPageID); err != nil {
+			if err := api.MoveContentAppend(ctx, folder.ID, *anchorPageID); err != nil {
 				return nil, fmt.Errorf("move folder %q under MARK_PARENTS page: %w", title, err)
 			}
-			return api.GetFolderByID(folder.ID)
+			return api.GetFolderByID(ctx, folder.ID)
 		}
 	}
 
@@ -135,8 +145,8 @@ func resolveFolder(
 // nothing about where the mapping is kept. A nil tracker disables the whole
 // mechanism, which is what every caller that does not opt in passes.
 type FolderTracker interface {
-	RecordFolder(space, folderPath, folderID string) error
-	LookupFolder(space, folderPath string) (string, bool, error)
+	RecordFolder(ctx context.Context, space, folderPath, folderID string) error
+	LookupFolder(ctx context.Context, space, folderPath string) (string, bool, error)
 }
 
 // ParentTracker remembers which Confluence page a declared parent chain
@@ -152,8 +162,8 @@ type FolderTracker interface {
 // An interface for the reason FolderTracker is one, and a nil tracker disables
 // it just the same.
 type ParentTracker interface {
-	RecordParent(space, parentPath, pageID string) error
-	LookupParent(space, parentPath string) (string, bool, error)
+	RecordParent(ctx context.Context, space, parentPath, pageID string) error
+	LookupParent(ctx context.Context, space, parentPath string) (string, bool, error)
 }
 
 // AncestryTracker is everything the resolver can remember about where a
@@ -161,6 +171,31 @@ type ParentTracker interface {
 type AncestryTracker interface {
 	FolderTracker
 	ParentTracker
+}
+
+// AncestryOptions are the settings shared by the functions that resolve and
+// create a page's ancestry.
+type AncestryOptions struct {
+	// DryRun looks up what exists and creates nothing.
+	DryRun bool
+	// FolderCache holds the folders the run has already resolved; nil
+	// resolves every one.
+	FolderCache *FolderCache
+	// Parents and Folders remember what parent chains and folder paths
+	// resolved to; nil remembers nothing. An AncestryTracker serves as both.
+	Parents ParentTracker
+	Folders FolderTracker
+	// Created is told of each parent page EnsureAncestry creates, and of none
+	// it finds; nil is told nothing.
+	Created func(page *confluence.PageInfo)
+	// Warnings collects what is worth saying about where the document's page
+	// was found; nil only logs it.
+	Warnings *report.Warnings
+	// FolderTitleAppendGeneratedHash creates each folder under its title with
+	// a short hash of where it sits, since Confluence holds folder titles
+	// unique across a space. A folder already there under its plain title is
+	// still used, and kept as it is.
+	FolderTitleAppendGeneratedHash bool
 }
 
 // ParentPathKey names a parent by the chain of titles leading to it.
@@ -176,7 +211,8 @@ func ParentPathKey(chain []string) string {
 
 // folderPathKey names a folder by the chain of titles leading to it, under the
 // anchor it hangs from. The anchor is part of the key because the same chain of
-// titles under a different anchor is a different folder.
+// titles under a different anchor is a different folder. The titles are those
+// FolderTitles creates, since a hash tells apart folders one anchor holds.
 func folderPathKey(anchorPageID *string, folders []string, upto int) string {
 	anchor := ""
 	if anchorPageID != nil {
@@ -185,62 +221,127 @@ func folderPathKey(anchorPageID *string, folders []string, upto int) string {
 	return anchor + "\x00" + strings.Join(folders[:upto+1], "\x00")
 }
 
+// FolderTitles are the titles the folders are created under, below the
+// parent pages titled parents in space. With hash each is its title with a
+// short hash of the space and the parent pages and folders above it, taken
+// as metadata.CaseFoldedHashTitle takes a page's: Confluence takes "Guides"
+// and "guides" for one folder, so they must hash alike or the second
+// spelling makes another.
+//
+// Exported so that a title can be checked before anything is created.
+func FolderTitles(space string, parents, folders []string, hash bool) []string {
+	titles := slices.Clone(folders)
+	if hash {
+		for i, title := range folders {
+			titles[i] = metadata.CaseFoldedHashTitle(slices.Concat(parents, folders[:i]), space, title)
+		}
+	}
+
+	return titles
+}
+
+// folderUnderID is the ID a folder is looked for and created under: the folder
+// before it, or else the anchor page; "" for the space root.
+func folderUnderID(parent *ParentInfo, anchorPageID *string) string {
+	switch {
+	case parent != nil:
+		return parent.ID
+	case anchorPageID != nil:
+		return *anchorPageID
+	default:
+		return ""
+	}
+}
+
+// findFolder is the folder the run cached under created, or else the one found
+// under that title, or else under title itself. Cached by created, as two
+// parent chains ending at one page hash a folder beneath it differently. Only
+// the plain title is looked for at the space root: no hashed folder was ever
+// created there.
+func findFolder(
+	ctx context.Context,
+	api *confluence.API,
+	options AncestryOptions,
+	space, title, created, underID string,
+	anchorPageID *string,
+) (*confluence.FolderInfo, error) {
+	if id, ok := options.FolderCache.lookup(space, underID, created); ok {
+		return api.GetFolderByID(ctx, id)
+	}
+
+	if created != title {
+		folder, err := resolveFolder(ctx, api, options.DryRun, false, space, created, underID, anchorPageID)
+		if err != nil || folder != nil {
+			return folder, err
+		}
+	}
+
+	return resolveFolder(ctx, api, options.DryRun, true, space, title, underID, anchorPageID)
+}
+
 // EnsureFolderAncestry creates the folder hierarchy and returns the final parent for page creation.
 // Top-level folders are created under anchorPageID (MARK_PARENTS page); nested folders nest under prior folders.
+// With options.FolderTitleAppendGeneratedHash, the hash covers the space and
+// the folders above.
+//
+// It reads options.DryRun, FolderCache and Folders.
 func EnsureFolderAncestry(
-	dryRun bool,
+	ctx context.Context,
 	api *confluence.API,
 	space string,
 	folders []string,
 	anchorPageID *string,
-	tracker FolderTracker,
+	options AncestryOptions,
+) (*ParentInfo, error) {
+	return ensureFolderAncestry(ctx, api, space, nil, folders, anchorPageID, options)
+}
+
+// ensureFolderAncestry is EnsureFolderAncestry for folders that hang from the
+// parent pages titled parents.
+func ensureFolderAncestry(
+	ctx context.Context,
+	api *confluence.API,
+	space string,
+	parents, folders []string,
+	anchorPageID *string,
+	options AncestryOptions,
 ) (*ParentInfo, error) {
 	if len(folders) == 0 {
 		return nil, nil
 	}
 
 	// Get space ID for folder API calls
-	spaceID, err := api.GetSpaceID(space)
+	spaceID, err := api.GetSpaceID(ctx, space)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get space ID for %q: %w", space, err)
 	}
+
+	created := FolderTitles(space, parents, folders, options.FolderTitleAppendGeneratedHash)
 
 	var parent *ParentInfo
 	rest := folders
 
 	// Find existing folders from the beginning of the hierarchy
 	for i, title := range folders {
-		var folder *confluence.FolderInfo
-		var err error
+		underID := folderUnderID(parent, anchorPageID)
 
-		underID := ""
-		if parent != nil {
-			underID = parent.ID
-		} else if anchorPageID != nil {
-			underID = *anchorPageID
-		}
-
-		if id, ok := cachedFolderID(space, underID, title); ok {
-			folder, err = api.GetFolderByID(id)
-		} else {
-			folder, err = resolveFolder(api, dryRun, space, title, underID, anchorPageID)
-		}
+		folder, err := findFolder(ctx, api, options, space, title, created[i], underID, anchorPageID)
 		if err != nil {
 			return nil, fmt.Errorf("error finding folder with title %q: %w", title, err)
 		}
 
-		if folder == nil && tracker != nil {
+		if folder == nil && options.Folders != nil {
 			// No folder carries this title. It may have been renamed in
 			// Confluence since the last run, in which case the folder recorded
 			// for this position is still the right one and creating another
 			// would split the hierarchy in two.
-			key := folderPathKey(anchorPageID, folders, i)
-			id, ok, lookupErr := tracker.LookupFolder(space, key)
+			key := folderPathKey(anchorPageID, created, i)
+			id, ok, lookupErr := options.Folders.LookupFolder(ctx, space, key)
 			if lookupErr != nil {
 				return nil, fmt.Errorf("unable to check whether folder %q was renamed: %w", title, lookupErr)
 			}
 			if ok {
-				folder, err = api.GetFolderByID(id)
+				folder, err = api.GetFolderByID(ctx, id)
 				if err != nil {
 					// Not "gone": GetFolderByID answers a 404 with (nil, nil),
 					// so an error here is a 401, a 403 or a 5xx that outlived
@@ -254,12 +355,26 @@ func EnsureFolderAncestry(
 					)
 				}
 
-				if folder == nil {
+				switch {
+				case folder == nil:
 					// Recorded, and really not there any more. Fall through and
 					// create it again.
-					log.Warn().Msgf("folder %q was recorded as %s, which no longer exists", title, id)
-				} else {
-					log.Info().Msgf(
+					options.Warnings.Add(report.WarningMissingPage,
+						"folder %q was recorded as %s, which no longer exists; it will be created again", title, id)
+				case folder.SpaceID == "":
+					// Neither this space's nor another's for certain: guessing
+					// either way splits the hierarchy or reaches outside it.
+					return nil, fmt.Errorf(
+						"unable to tell which space folder %s, recorded for %q, is in", id, title,
+					)
+				case folder.SpaceID != spaceID:
+					// The manifest speaks for this space's folders alone, and
+					// pages created under one elsewhere would land in its space.
+					options.Warnings.Add(report.WarningOtherSpace,
+						"folder %q was recorded as %s, which is not in space %q; it is left alone", title, id, space)
+					folder = nil
+				default:
+					logctx.From(ctx).Info().Msgf(
 						"folder %q was renamed to %q; using it rather than creating another",
 						title, folder.Title,
 					)
@@ -271,20 +386,20 @@ func EnsureFolderAncestry(
 			break
 		}
 
-		if tracker != nil {
-			if err := tracker.RecordFolder(space, folderPathKey(anchorPageID, folders, i), folder.ID); err != nil {
+		if options.Folders != nil {
+			if err := options.Folders.RecordFolder(ctx, space, folderPathKey(anchorPageID, created, i), folder.ID); err != nil {
 				return nil, err
 			}
 		}
 
-		cacheFolder(space, underID, title, folder.ID)
-		log.Debug().Msgf("folder %q exists: %s", title, folder.ID)
+		options.FolderCache.store(space, underID, created[i], folder.ID)
+		logctx.From(ctx).Debug().Msgf("folder %q exists: %s", title, folder.ID)
 
 		rest = folders[i:]
 		parent = &ParentInfo{
 			ID:    folder.ID,
 			Title: folder.Title,
-			Type:  "folder",
+			Type:  confluence.ContentFolder,
 		}
 	}
 
@@ -296,19 +411,21 @@ func EnsureFolderAncestry(
 		return parent, nil
 	}
 
-	log.Debug().Msgf(
+	// rest is the tail of folders that does not exist yet, so its offset
+	// within folders is what makes a recorded key match on the next run.
+	firstNew := len(folders) - len(rest)
+
+	logctx.From(ctx).Debug().Msgf(
 		"folders to be created: %s",
-		strings.Join(rest, ` > `),
+		strings.Join(created[firstNew:], ` > `),
 	)
 
-	if !dryRun {
-		// rest is the tail of folders that does not exist yet, so its offset
-		// within folders is what makes a recorded key match on the next run.
-		firstNew := len(folders) - len(rest)
+	if !options.DryRun {
 		for offset, title := range rest {
-			var folder *confluence.FolderInfo
-			var err error
+			underID := folderUnderID(parent, anchorPageID)
+			name := created[firstNew+offset]
 
+			underKind := confluence.ContentFolder
 			if parent == nil {
 				if anchorPageID == nil {
 					return nil, fmt.Errorf(
@@ -316,20 +433,12 @@ func EnsureFolderAncestry(
 						title,
 					)
 				}
-				folder, err = api.CreateFolder(spaceID, title, anchorPageID, "page")
-			} else {
-				pid := parent.ID
-				folder, err = api.CreateFolder(spaceID, title, &pid, "folder")
+				underKind = confluence.ContentPage
 			}
+
+			folder, err := api.CreateFolder(ctx, spaceID, name, &underID, underKind)
 			if err != nil {
 				createErr := err
-
-				underID := ""
-				if parent != nil {
-					underID = parent.ID
-				} else if anchorPageID != nil {
-					underID = *anchorPageID
-				}
 
 				// Another file in the same run may have created this folder
 				// already. Asked by looking for the folder rather than by
@@ -339,36 +448,31 @@ func EnsureFolderAncestry(
 				// hit into a hard failure. A create that failed for a real
 				// reason leaves nothing to find, and the original error is what
 				// gets reported.
-				if id, ok := cachedFolderID(space, underID, title); ok {
-					folder, err = api.GetFolderByID(id)
-				} else {
-					folder, err = resolveFolder(api, dryRun, space, title, underID, anchorPageID)
-				}
+				folder, err = findFolder(ctx, api, options, space, title, name, underID, anchorPageID)
 				if err != nil || folder == nil {
+					hint := ""
+					if !options.FolderTitleAppendGeneratedHash {
+						hint = " (if another folder in the space has this title, rename one of them, or use --folder-title-append-generated-hash)"
+					}
+
 					return nil, fmt.Errorf(
-						"error creating folder with title %q: %w",
-						title,
+						"error creating folder with title %q%s: %w",
+						name, hint,
 						createErr,
 					)
 				}
 
-				log.Info().Msgf(
+				logctx.From(ctx).Info().Msgf(
 					"folder %q already exists as %s; using it rather than creating another",
-					title, folder.ID,
+					name, folder.ID,
 				)
 			}
 
-			underID := ""
-			if parent != nil {
-				underID = parent.ID
-			} else if anchorPageID != nil {
-				underID = *anchorPageID
-			}
-			cacheFolder(space, underID, title, folder.ID)
+			options.FolderCache.store(space, underID, name, folder.ID)
 
-			if tracker != nil {
-				key := folderPathKey(anchorPageID, folders, firstNew+offset)
-				if err := tracker.RecordFolder(space, key, folder.ID); err != nil {
+			if options.Folders != nil {
+				key := folderPathKey(anchorPageID, created, firstNew+offset)
+				if err := options.Folders.RecordFolder(ctx, space, key, folder.ID); err != nil {
 					return nil, err
 				}
 			}
@@ -376,23 +480,20 @@ func EnsureFolderAncestry(
 			parent = &ParentInfo{
 				ID:    folder.ID,
 				Title: folder.Title,
-				Type:  "folder",
+				Type:  confluence.ContentFolder,
 			}
 		}
 	} else {
-		log.Info().Msgf(
+		logctx.From(ctx).Info().Msgf(
 			"skipping folder creation due to dry-run mode, need to create %d folders: %v",
 			len(rest),
-			rest,
+			created[firstNew:],
 		)
 		// For dry-run, simulate the final parent
-		if len(rest) > 0 {
-			finalTitle := rest[len(rest)-1]
-			parent = &ParentInfo{
-				ID:    dryRunFolderID,
-				Title: finalTitle,
-				Type:  "folder",
-			}
+		parent = &ParentInfo{
+			ID:    dryRunFolderID,
+			Title: created[len(created)-1],
+			Type:  confluence.ContentFolder,
 		}
 	}
 
@@ -402,17 +503,17 @@ func EnsureFolderAncestry(
 // EnsureMixedAncestry creates folders under the MARK_PARENTS anchor page, then returns a folder-parent
 // marker so leaf pages are created inside the deepest folder.
 func EnsureMixedAncestry(
-	dryRun bool,
+	ctx context.Context,
 	api *confluence.API,
-	tracker AncestryTracker,
 	space string,
 	folders []string,
 	pages []string,
+	options AncestryOptions,
 ) (*confluence.PageInfo, error) {
 	var anchorPageID *string
 
 	if len(pages) > 0 {
-		anchor, err := EnsureAncestry(dryRun, api, space, pages, tracker)
+		anchor, err := EnsureAncestry(ctx, api, space, pages, options)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve MARK_PARENTS page ancestry: %w", err)
 		}
@@ -426,8 +527,8 @@ func EnsureMixedAncestry(
 		// sits now rather than where a real run would put it. A real run
 		// creates the rest of the chain and new folders beneath it, so the
 		// folder parent is one that does not exist yet.
-		if dryRun && len(folders) > 0 && !strings.EqualFold(anchor.Title, pages[len(pages)-1]) {
-			log.Info().Msgf(
+		if options.DryRun && len(folders) > 0 && !strings.EqualFold(anchor.Title, pages[len(pages)-1]) {
+			logctx.From(ctx).Info().Msgf(
 				"skipping folder creation due to dry-run mode: MARK_PARENTS chain %q is not there yet, so neither are folders %v",
 				strings.Join(pages, " > "), folders,
 			)
@@ -435,7 +536,7 @@ func EnsureMixedAncestry(
 			return &confluence.PageInfo{
 				ID:    dryRunFolderID,
 				Type:  "folder-parent",
-				Title: folders[len(folders)-1],
+				Title: FolderTitles(space, pages, folders, options.FolderTitleAppendGeneratedHash)[len(folders)-1],
 			}, nil
 		}
 	}
@@ -444,10 +545,10 @@ func EnsureMixedAncestry(
 		if len(pages) == 0 {
 			return nil, nil
 		}
-		return EnsureAncestry(dryRun, api, space, pages, tracker)
+		return EnsureAncestry(ctx, api, space, pages, options)
 	}
 
-	folderParent, err := EnsureFolderAncestry(dryRun, api, space, folders, anchorPageID, tracker)
+	folderParent, err := ensureFolderAncestry(ctx, api, space, pages, folders, anchorPageID, options)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create folder hierarchy: %w", err)
 	}
@@ -466,19 +567,21 @@ func EnsureMixedAncestry(
 	}, nil
 }
 
+// EnsureAncestry finds the chain of parent pages titled ancestry, creating the
+// missing ones, and returns the last. It reads options.DryRun and Parents.
 func EnsureAncestry(
-	dryRun bool,
+	ctx context.Context,
 	api *confluence.API,
 	space string,
 	ancestry []string,
-	tracker ParentTracker,
+	options AncestryOptions,
 ) (*confluence.PageInfo, error) {
 	var parent *confluence.PageInfo
 
 	rest := ancestry
 
 	for i, title := range ancestry {
-		page, err := api.FindPage(space, title, "page")
+		page, err := api.FindPage(ctx, space, title, confluence.ContentPage)
 		if err != nil {
 			return nil, fmt.Errorf("error during finding parent page with title %q: %w", title, err)
 		}
@@ -487,10 +590,10 @@ func EnsureAncestry(
 			break
 		}
 
-		log.Debug().Msgf("parent page %q exists: %s", title, page.Links.Full)
+		logctx.From(ctx).Debug().Msgf("parent page %q exists: %s", title, page.Links.Full)
 
-		if tracker != nil {
-			if err := tracker.RecordParent(space, ParentPathKey(ancestry[:i+1]), page.ID); err != nil {
+		if options.Parents != nil {
+			if err := options.Parents.RecordParent(ctx, space, ParentPathKey(ancestry[:i+1]), page.ID); err != nil {
 				return nil, err
 			}
 		}
@@ -502,7 +605,7 @@ func EnsureAncestry(
 	if parent != nil {
 		rest = rest[1:]
 	} else {
-		page, err := api.FindRootPage(space)
+		page, err := api.FindRootPage(ctx, space)
 		if err != nil {
 			return nil, fmt.Errorf("can't find root page for space %q: %w", space, err)
 		}
@@ -513,26 +616,30 @@ func EnsureAncestry(
 		return parent, nil
 	}
 
-	log.Debug().
+	logctx.From(ctx).Debug().
 		Msgf(
 			"empty pages under %q to be created: %s",
 			parent.Title,
 			strings.Join(rest, ` > `),
 		)
 
-	if !dryRun {
+	if !options.DryRun {
 		// rest is the tail of ancestry that does not exist yet, so its offset
 		// within ancestry is what makes a recorded key match on the next run.
 		firstNew := len(ancestry) - len(rest)
 		for offset, title := range rest {
-			page, err := api.CreatePage(space, "page", parent, title, ``)
+			page, err := api.CreatePage(ctx, space, confluence.ContentPage, parent, title, ``)
 			if err != nil {
 				return nil, fmt.Errorf("error during creating parent page with title %q: %w", title, err)
 			}
 
-			if tracker != nil {
+			if options.Created != nil {
+				options.Created(page)
+			}
+
+			if options.Parents != nil {
 				key := ParentPathKey(ancestry[:firstNew+offset+1])
-				if err := tracker.RecordParent(space, key, page.ID); err != nil {
+				if err := options.Parents.RecordParent(ctx, space, key, page.ID); err != nil {
 					return nil, err
 				}
 			}
@@ -540,7 +647,7 @@ func EnsureAncestry(
 			parent = page
 		}
 	} else {
-		log.Info().
+		logctx.From(ctx).Info().
 			Msgf(
 				"skipping page creation due to enabled dry-run mode, "+
 					"need to create %d pages: %v",
@@ -563,11 +670,12 @@ func EnsureAncestry(
 var ErrAncestryMismatch = errors.New("page is not under the declared parents")
 
 func ValidateAncestry(
+	ctx context.Context,
 	api *confluence.API,
 	space string,
 	ancestry []string,
 ) (*confluence.PageInfo, error) {
-	page, err := api.FindPage(space, ancestry[len(ancestry)-1], "page")
+	page, err := api.FindPage(ctx, space, ancestry[len(ancestry)-1], confluence.ContentPage)
 	if err != nil {
 		return nil, err
 	}
@@ -582,9 +690,9 @@ func ValidateAncestry(
 		// page must not fail every document in it. Without one to compare
 		// against, a parentless page is treated as the misplacement below --
 		// which is recoverable, where refusing outright was not.
-		homepage, err := api.FindHomePage(space)
+		homepage, err := api.FindHomePage(ctx, space)
 		if err != nil {
-			log.Debug().Err(err).Msgf(
+			logctx.From(ctx).Debug().Err(err).Msgf(
 				"no home page for space %q; cannot tell whether %q is it",
 				space, page.Title,
 			)
@@ -593,7 +701,7 @@ func ValidateAncestry(
 		}
 
 		if homepage != nil && page.ID == homepage.ID {
-			log.Debug().Msgf("page is homepage for space %q", space)
+			logctx.From(ctx).Debug().Msgf("page is homepage for space %q", space)
 			isHomepage = true
 		} else {
 			// The page sits at the root of its space and is not the homepage,
@@ -618,22 +726,11 @@ func ValidateAncestry(
 			actual = append(actual, ancestor.Title)
 		}
 
-		valid := false
-
-		if len(actual) == len(ancestry)-1 {
-			broken := false
-			for i := 0; i < len(actual); i++ {
-				if actual[i] != ancestry[i] {
-					broken = true
-					break
-				}
-			}
-
-			if !broken {
-				if ancestry[len(ancestry)-1] == page.Title {
-					valid = true
-				}
-			}
+		// The page's own title is not compared: it was just found by
+		// ancestry[len(ancestry)-1], so it is the title asked for.
+		valid := len(actual) == len(ancestry)-1
+		for i := 0; valid && i < len(actual); i++ {
+			valid = strings.EqualFold(actual[i], ancestry[i])
 		}
 
 		if !valid {
@@ -646,17 +743,7 @@ func ValidateAncestry(
 	}
 
 	for _, parent := range ancestry[:len(ancestry)-1] {
-		found := false
-
-		// skipping root article title
-		for _, ancestor := range page.Ancestors {
-			if ancestor.Title == parent {
-				found = true
-				break
-			}
-		}
-
-		if !found {
+		if !hasAncestorTitled(page, parent) {
 			list := []string{}
 
 			for _, ancestor := range page.Ancestors {

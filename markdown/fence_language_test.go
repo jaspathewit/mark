@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,11 +24,12 @@ func TestFenceLanguageWithNonWordCharacters(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.info, func(t *testing.T) {
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
 			out, _, err := CompileMarkdown(
-				[]byte("```"+tt.info+"\nx\n```\n"), std, "test.md", types.MarkConfig{})
+				t.Context(),
+				[]byte("```"+tt.info+"\nx\n```\n"), std, "test.md", Options{})
 			require.NoError(t, err)
 
 			assert.Contains(t, out, `<ac:parameter ac:name="language">`+tt.lang+`</ac:parameter>`)
@@ -52,11 +53,12 @@ func TestFenceOptionsStillParse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.info, func(t *testing.T) {
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
 			out, _, err := CompileMarkdown(
-				[]byte("```"+tt.info+"\nx\n```\n"), std, "test.md", types.MarkConfig{})
+				t.Context(),
+				[]byte("```"+tt.info+"\nx\n```\n"), std, "test.md", Options{})
 			require.NoError(t, err)
 
 			assert.Contains(t, out, tt.want)

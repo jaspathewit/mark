@@ -1,15 +1,14 @@
 package renderer
 
+import "strings"
+
 // AdmonitionType is a Confluence call-out macro: the box every admonition
 // syntax mark understands is published as. Its String is the macro's ac:name.
 //
-// Three syntaxes produce one -- a legacy "Info:" blockquote, a GitHub alert and
-// an MkDocs "!!!" admonition -- and each has its own vocabulary, looked up in
-// the per-syntax tables below. The tables do not agree on what a word means:
-// `!!! note` is the note macro, but `> [!NOTE]` is the info macro, and a GitHub
-// "warning" is Confluence's note where an MkDocs one is Confluence's warning.
-// That divergence is published behaviour, kept as it is; unifying it would
-// change the pages people already have.
+// Three syntaxes produce one -- a colon blockquote ("> Info:"), a GitHub
+// alert and an MkDocs "!!!" admonition -- and a word means the same macro in
+// each of them: admonitionTypes, and mkDocsOnlyTypes for the words only MkDocs
+// reads.
 type AdmonitionType int
 
 const (
@@ -40,62 +39,82 @@ func (t AdmonitionType) String() string {
 	return admonitionMacros[t]
 }
 
-// mkDocsAdmonitionTypes maps an MkDocs admonition class to its macro. Any other
-// class -- MkDocs has a dozen -- is AdmonitionNone.
-var mkDocsAdmonitionTypes = map[string]AdmonitionType{
-	"info":    AdmonitionInfo,
-	"note":    AdmonitionNote,
-	"warning": AdmonitionWarning,
-	"tip":     AdmonitionTip,
-}
-
-// ghAlertTypes maps a GitHub alert type, as the GH alerts transformer records
-// it, to its macro. Confluence has no "important" or "caution", so the five
-// alerts are folded onto its four macros, and the names shift on the way:
-// note is info, warning is note, caution is warning. An unknown type is info
-// (see ghAlertType).
-var ghAlertTypes = map[string]AdmonitionType{
+// admonitionTypes maps the admonition words the syntaxes share to their
+// macros, in the colour GitHub gives the word, or MkDocs Material for a word
+// GitHub does not have: blue for information, green for advice, yellow for a
+// warning, red for danger. Confluence's note macro is the yellow one, so
+// "note" is info and "warning" is note.
+//
+// The colon syntax reads every word here (syntax.AdmonitionWords), GitHub its
+// five alert types, and MkDocs every word but "warn", which is not one of its
+// types, and mkDocsOnlyTypes besides.
+var admonitionTypes = map[string]AdmonitionType{
 	"note":      AdmonitionInfo,
-	"tip":       AdmonitionTip,
+	"info":      AdmonitionInfo,
 	"important": AdmonitionInfo,
+
+	"tip":  AdmonitionTip,
+	"hint": AdmonitionTip,
+
 	"warning":   AdmonitionNote,
-	"caution":   AdmonitionWarning,
+	"warn":      AdmonitionNote,
+	"attention": AdmonitionNote,
+
+	"caution": AdmonitionWarning,
+	"danger":  AdmonitionWarning,
 }
 
-// ghAlertType looks an alert type up in ghAlertTypes, falling back to info.
+// mkDocsOnlyTypes are the MkDocs Material types, and their aliases, that are
+// not markers in the colon syntax: too many quoted lines open with "Error:",
+// "Done:" or "Bug:" that are not meant as a box. Material's question, example
+// and quote types have no box: Confluence has no purple one for example, and
+// a quote is a quotation.
+var mkDocsOnlyTypes = map[string]AdmonitionType{
+	"abstract": AdmonitionInfo,
+	"summary":  AdmonitionInfo,
+	"tldr":     AdmonitionInfo,
+	"todo":     AdmonitionInfo,
+
+	"success": AdmonitionTip,
+	"check":   AdmonitionTip,
+	"done":    AdmonitionTip,
+
+	"error":   AdmonitionWarning,
+	"failure": AdmonitionWarning,
+	"fail":    AdmonitionWarning,
+	"missing": AdmonitionWarning,
+	"bug":     AdmonitionWarning,
+}
+
+// admonitionType looks word up in admonitionTypes, answering AdmonitionNone
+// for a word that is not there.
+func admonitionType(word string) AdmonitionType {
+	if t, ok := admonitionTypes[word]; ok {
+		return t
+	}
+	return AdmonitionNone
+}
+
+// ghAlertType returns the macro of a GitHub alert type, as the GH alerts
+// transformer records it: one of note, tip, important, warning and caution.
+// Anything else is info.
 func ghAlertType(alertType string) AdmonitionType {
-	if t, ok := ghAlertTypes[alertType]; ok {
+	if t := admonitionType(alertType); t != AdmonitionNone {
 		return t
 	}
 	return AdmonitionInfo
 }
 
-// BlockQuoteType is the type of a legacy "Info:" blockquote.
-//
-// Deprecated: use AdmonitionType, which the blockquote and MkDocs renderers
-// now share.
-type BlockQuoteType = AdmonitionType
-
-// Deprecated: use the Admonition-prefixed constants.
-const (
-	Info = AdmonitionInfo
-	Note = AdmonitionNote
-	Warn = AdmonitionWarning
-	Tip  = AdmonitionTip
-	None = AdmonitionNone
-)
-
-// MkDocsAdmonitionType is the type of an MkDocs "!!!" admonition.
-//
-// Deprecated: use AdmonitionType, which the blockquote and MkDocs renderers
-// now share.
-type MkDocsAdmonitionType = AdmonitionType
-
-// Deprecated: use the Admonition-prefixed constants.
-const (
-	AInfo = AdmonitionInfo
-	ANote = AdmonitionNote
-	AWarn = AdmonitionWarning
-	ATip  = AdmonitionTip
-	ANone = AdmonitionNone
-)
+// mkDocsAdmonitionType returns the macro of an MkDocs admonition class, in any
+// case, as Python-Markdown lower-cases it. Any other class -- question,
+// example, quote, or "warn", which MkDocs does not have -- is AdmonitionNone.
+func mkDocsAdmonitionType(class string) AdmonitionType {
+	class = strings.ToLower(class)
+	if t, ok := mkDocsOnlyTypes[class]; ok {
+		return t
+	}
+	if class == "warn" {
+		return AdmonitionNone
+	}
+	return admonitionType(class)
+}

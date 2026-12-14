@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kovetskiy/mark/v17/internal/mdsource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,8 +39,8 @@ func TestOrdinaryCommentIsNotAHeader(t *testing.T) {
 }
 
 // TestCommentAmongHeadersDoesNotStrandThemBelowIt: a comment that ended the
-// header run would take every header after it out of scope -- the same failure
-// a blank line used to cause, arriving by a different route.
+// header run would take every header after it out of scope, as a blank line
+// would.
 func TestCommentAmongHeadersDoesNotStrandThemBelowIt(t *testing.T) {
 	meta, _, err := extract(t, `<!-- Space: DOCS -->
 <!-- TODO: rewrite -->
@@ -69,11 +70,10 @@ func TestCommentAboveHeadersLeavesThemAlone(t *testing.T) {
 	assert.Equal(t, "Above", meta.Title)
 }
 
-// TestMisspelledHeaderIsStillRefused: the point of refusing an unknown header
-// was that a typo silently changed what was published -- the line is taken out
-// of the body either way, so the page went up without whatever it asked for and
-// the run still exited zero. That has to survive being made lenient about
-// ordinary comments.
+// TestMisspelledHeaderIsStillRefused: a misspelled header is refused because
+// the line is taken out of the body either way, so the page would go up without
+// whatever it asked for and the run would still exit zero. Being lenient about
+// ordinary comments must not change that.
 func TestMisspelledHeaderIsStillRefused(t *testing.T) {
 	typos := map[string]string{
 		"Titel":  "Title", // transposed
@@ -94,9 +94,9 @@ func TestMisspelledHeaderIsStillRefused(t *testing.T) {
 	}
 }
 
-// TestHeaderNamesAreMatchedWithoutCase pins what canonicalHeader replaced: the
-// old code title-cased the key, which is how any comment became a header name.
-// Matching against the list has to keep accepting the spellings documents use.
+// TestHeaderNamesAreMatchedWithoutCase: canonicalHeader matches against the
+// list rather than title-casing the key, which would make any comment a header
+// name, and it has to accept the spellings documents use.
 func TestHeaderNamesAreMatchedWithoutCase(t *testing.T) {
 	meta, _, err := extract(t, "<!-- space: DOCS -->\n<!-- TITLE: Shouted -->\n\nBody.\n")
 
@@ -144,12 +144,12 @@ func TestStrandedHeaderWarningSkipsCodeBlocks(t *testing.T) {
 	require.NoError(t, err)
 
 	// warnStrandedHeaders only logs, so the assertion is on what it inspects:
-	// the fenced line must be inside a region CodeRegions reports.
-	regions := CodeRegions([]byte(body))
+	// the fenced line must be inside a region mdsource.CodeRegions reports.
+	regions := mdsource.CodeRegions([]byte(body))
 	index := strings.Index(body, "<!-- Space: EXAMPLE -->")
 	require.GreaterOrEqual(t, index, 0)
 
-	assert.True(t, InCode(regions, index),
+	assert.True(t, mdsource.InCode(regions, index),
 		"the example must be seen as code, not as a stranded header")
 }
 

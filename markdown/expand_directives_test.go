@@ -1,13 +1,13 @@
-package mark_test
+package markdown_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
-	mark "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,10 +30,10 @@ func compileFile(t *testing.T, path string) (string, error) {
 	source, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := mark.CompileMarkdown(source, lib, path, types.MarkConfig{})
+	out, _, err := markdown.CompileMarkdown(t.Context(), source, lib, path, markdown.Options{})
 
 	return out, err
 }

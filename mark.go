@@ -2,276 +2,860 @@ package mark
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	// SHA-1 is used only as a content fingerprint for --changes-only, never as
-	// a security primitive. The digest is embedded in the page version message
-	// and matched back with a 40-hex-character regex, so widening it would stop
-	// mark from recognising pages published by earlier versions.
-	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // G505: non-cryptographic content fingerprint
-	"encoding/hex"
 	"errors"
 	"fmt"
-	stdhtml "html"
 	"io"
 	"io/fs"
-	"math"
+	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/d2"
-	"github.com/kovetskiy/mark/v16/includes"
-	"github.com/kovetskiy/mark/v16/manifest"
-	markmd "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/mermaid"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/kovetskiy/mark/v16/page"
-	"github.com/kovetskiy/mark/v16/report"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
-	"github.com/kovetskiy/mark/v16/vfs"
-	"github.com/rs/zerolog/log"
-	"go.yaml.in/yaml/v3"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/chrome"
+	"github.com/kovetskiy/mark/v17/comments"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/d2"
+	"github.com/kovetskiy/mark/v17/fingerprint"
+	"github.com/kovetskiy/mark/v17/header"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/includes"
+	"github.com/kovetskiy/mark/v17/internal/fspath"
+	"github.com/kovetskiy/mark/v17/internal/globpattern"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/mdsource"
+	"github.com/kovetskiy/mark/v17/internal/rendercheck"
+	"github.com/kovetskiy/mark/v17/manifest"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/mermaid"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/page"
+	"github.com/kovetskiy/mark/v17/report"
+	"github.com/kovetskiy/mark/v17/stdlib"
 )
 
-var markerRegex = regexp.MustCompile(`(?s)<ac:inline-comment-marker ac:ref="([^"]+)">(.*?)</ac:inline-comment-marker>`)
-
-// Config holds all configuration options for running Mark.
+// Config is everything Run needs: the publish settings each document is
+// published with, and the settings about the run as a whole, which only Run,
+// seeing every file, can act on.
 type Config struct {
-	// Connection settings
+	PublishConfig
+
+	// Files is the glob naming the documents to publish.
+	Files string
+
+	// Paths names documents to publish exactly, with no glob meaning, instead
+	// of or beside Files: a path holding *, ?, [ or { is that file. A path
+	// that does not exist is not published but is still named, so with
+	// Tracking.Partial a deleted file listed here is looked for like one Files
+	// matches -- which is how a job gives the paths a change touched, as git
+	// diff --no-renames --name-only lists them, a renamed file's old path
+	// included.
+	Paths []string
+
+	// Documents are published in addition to the files Files matches, or
+	// instead of them when Files is empty: documents handed over from memory,
+	// each named by its Path and kept in the page manifest under its Key.
+	// They are published after the files, in the order given. They take part
+	// in everything a run does across its files. Under ParentsFromPath their
+	// Paths are laid out with the files, as one hierarchy, and a document
+	// named like a directory's README or index titles that directory from its
+	// Content; a run of Documents alone needs ParentsFromPathRoot.
+	//
+	// A Files pattern that matches nothing still fails the run, documents or
+	// not, unless CI is set: the pattern's pages would otherwise all read as
+	// orphans, with the documents' pages keeping the space from looking
+	// empty. Under CI such a pattern is only warned about, and its pages are
+	// not looked at for orphans.
+	Documents []Document
+
+	// DocumentScope names the Documents for the page manifest the way Files
+	// names the files: a page published from a document is recorded under
+	// it, and a later run with the same scope that no longer publishes that
+	// document's Key finds the page orphaned, and --on-orphan acts on it. A
+	// run's documents are also only taken for renames, by their content, of
+	// documents recorded under the same scope: the same content, or with
+	// Tracking.RenameSimilarity, a page whose text is clearly the closest.
+	//
+	// With Tracking.Partial the run publishes only some of the scope's
+	// documents. Given every other key of the scope in DocumentKeys, it still
+	// covers the whole scope; without them it covers only the keys it
+	// publishes, finds no orphans and follows no rename, and leaves every
+	// other page of the scope alone and tracked.
+	//
+	// A scope's orphans in a space are archived or deleted only when the run
+	// published one of its documents there; for a partial run given
+	// DocumentKeys, only while some key of the scope tracked there before the
+	// run is still there, published or listed. Otherwise they are only
+	// reported, as a failed render or a bad key list would empty the scope.
+	//
+	// Empty, documents take part in no orphan handling and no rename
+	// detection: a page is found again by its Key alone, and never reported,
+	// archived or deleted because a later run did not publish it, with
+	// Tracking.Partial or without. Files published alongside keep their own
+	// scope, their pattern, either way. It needs Tracking.TrackPages, and a
+	// scope is never mistaken for a --files pattern.
+	DocumentScope string
+
+	// DocumentKeys names, for a run with Tracking.Partial, every Key of
+	// DocumentScope that still exists and that the run does not publish, such
+	// as all the keys a caller can list without rendering their documents;
+	// keys of Documents may be named too. With the run's Documents they are
+	// the scope's whole key set, so nothing else has to be remembered:
+	//
+	//   - a key tracked under the scope and in neither is gone: an orphan,
+	//     which OnOrphan acts on, so a key left out by mistake is removed too;
+	//   - a document under a new Key with the content of exactly one gone key,
+	//     or under Tracking.RenameSimilarity a text clearly closest to one gone
+	//     key's page, is that document renamed, and its page follows it;
+	//   - a key named here is left alone and tracked: it is never taken for a
+	//     rename or a move, and a page it owns that another document finds by
+	//     title is a conflict to warn of.
+	//
+	// Empty is no list, not an empty scope: a caller whose documents are the
+	// whole scope publishes them without Partial. It needs DocumentScope and
+	// Tracking.Partial: a run without Partial already covers the whole scope
+	// with its documents alone. A run finds a scope's pages only in the
+	// spaces it publishes to, so DocumentKeys with nothing to publish is
+	// refused, or under CI only warned about.
+	DocumentKeys []string
+
+	Connection ConnectionConfig
+
+	// ParentsFromPath places each page under pages standing for the
+	// directories between ParentsFromPathRoot and its file, laid out from the
+	// whole file set, the Documents' Paths included.
+	ParentsFromPath     bool
+	ParentsFromPathRoot string
+
+	// ContinueOnError goes on to the next file after one fails, and fails the
+	// run at the end with a *FilesFailedError holding a *FileError for each,
+	// unless the run as a whole fails after its files -- an orphan that could
+	// not be handled, or a link left unresolved -- which is then the error.
+	// Without it, Run stops at the first file that fails, with a *FileError.
+	// A cancelled run's error is the cancellation to errors.Is, and any files
+	// that failed before it are only in the report.
+	ContinueOnError bool
+	// CI makes a glob that matches no files a warning rather than an error.
+	CI bool
+
+	// Unwatch stops the authenticated user watching the pages the run wrote,
+	// once it ends, except those they watched before.
+	Unwatch bool
+
+	Tracking TrackingConfig
+	Report   ReportConfig
+}
+
+// PublishConfig is how each document is published: what Run and a Publisher
+// both act on, file by file.
+type PublishConfig struct {
+	Mode      ModeConfig
+	Page      PageConfig
+	Update    UpdateConfig
+	Links     LinkConfig
+	Rendering RenderingConfig
+
+	// Output is where a compile-only or dry run prints the compiled body, and
+	// where Run writes its page URLs and, unless ReportConfig.Output is set,
+	// its report. If nil, output is discarded; the CLI sets this to os.Stdout.
+	Output io.Writer
+}
+
+// ConnectionConfig is where Confluence is and who to be there.
+type ConnectionConfig struct {
 	BaseURL               string
 	Username              string
 	Password              string
-	PageID                string
 	InsecureSkipTLSVerify bool
+}
 
-	// File selection
-	Files string
+// api is a client for this Confluence, with the rest of its settings in opts.
+func (c ConnectionConfig) api(opts confluence.Options) *confluence.API {
+	opts.Username, opts.Password, opts.InsecureSkipVerify = c.Username, c.Password, c.InsecureSkipTLSVerify
 
-	// Behaviour
-	CompileOnly     bool
-	DryRun          bool
-	ContinueOnError bool
-	CI              bool
+	return confluence.NewAPI(c.BaseURL, opts)
+}
 
-	// Page content
+// ModeConfig is how far publishing goes.
+type ModeConfig struct {
+	CompileOnly bool
+	DryRun      bool
+
+	// Offline says a compile has no Confluence to ask, and requires
+	// CompileOnly. A relative link to another document is then checked against
+	// the files alone and left as written, rather than rewritten to the page
+	// found for it, and an ac: link fails the confluence check, which only
+	// Confluence can answer. Without it a compile looks those pages up, so
+	// that what it prints is what a real run would publish.
+	Offline bool
+}
+
+// readOnly reports whether a run in this mode must leave Confluence untouched. A compile
+// prints the body it would have sent and stops; a dry run reports what it would
+// have done. Neither publishes anything, so neither may delete, archive or
+// reorder either -- a guard that asks only about --dry-run is one --compile-only
+// walks straight past.
+func (m ModeConfig) readOnly() bool {
+	return m.DryRun || m.CompileOnly
+}
+
+// PageConfig is which page a document publishes to: the one PageID names, or
+// the one its space, parents and title find.
+type PageConfig struct {
+	PageID                   string
 	Space                    string
 	Parents                  []string
 	TitleFromH1              bool
 	TitleFromFilename        bool
 	TitleAppendGeneratedHash bool
-	ParentsFromPath          bool
-	ParentsFromPathRoot      string
-	ContentAppearance        string
+	// FolderTitleAppendGeneratedHash is TitleAppendGeneratedHash for the
+	// folders a run creates; see page.AncestryOptions.
+	FolderTitleAppendGeneratedHash bool
+	ContentAppearance              metadata.Appearance
 
-	// Page updates
-	MinorEdit          bool
-	VersionMessage     string
-	EditLock           bool
-	ChangesOnly        bool
-	PreserveComments   bool
-	TrackPages         bool
-	ManifestPage       string
-	ManifestPrefix     string
-	NoOverwrite        bool
+	// DirectParent moves a page that is below its last declared parent but
+	// not directly under it, e.g. one left under a page a since-deleted
+	// document published between the two. Off, a page anywhere below its
+	// declared parents counts as placed.
+	DirectParent bool
+}
+
+// UpdateConfig is how a page is written once it is found.
+type UpdateConfig struct {
+	MinorEdit        bool
+	VersionMessage   string
+	EditLock         bool
+	ChangesOnly      bool
+	PreserveComments bool
+	AppendLabels     bool
+	GlobalProperties string
+}
+
+// LinkConfig is which links are checked, whether one that does not resolve
+// fails the run, and where relative links are looked for.
+type LinkConfig struct {
 	CheckLinks         []string
 	CheckLinksWarnOnly bool
-	AppendLabels       bool
-	GlobalProperties   string
-	OnOrphan           string
-	OutputFormat       string
-	OrphanUnder        string
 
-	// Rendering
-	DropH1           bool
-	StripLinebreaks  bool
-	MermaidEngine    string
-	MermaidScale     float64
-	MermaidOutput    string
-	MermaidBundle    bool
-	D2Output         string
-	D2Scale          float64
-	D2BundleRemote   bool
-	MathFormat       string
-	MathScale        float64
-	Features         []string
-	ImageAlign       string
+	// StagedRoot and SourceRoot are for a caller that publishes copies of its
+	// documents from a staging directory: StagedRoot is the directory the
+	// copies are under, SourceRoot the tree they were made from. A relative
+	// link that names no file beside the staged document is then looked for
+	// at the same place under SourceRoot, which is where the link was written
+	// to make sense, both when it is checked and when it is rewritten to the
+	// page it names. A file beside the staged document still comes first,
+	// since that copy is the one that publishes.
+	//
+	// Both or neither: empty resolves links against the document's own
+	// directory alone. Each must be an existing directory, and every file Run
+	// is given, Sync: false or not, must be under StagedRoot. Relative paths are taken from the
+	// working directory.
+	StagedRoot string
+	SourceRoot string
+
+	// SourceRootCheckOnly looks under SourceRoot for the check alone: a link
+	// to a file found only there passes the internal check and is left as
+	// written, rather than rewritten to a page read from a file that is not
+	// what publishes -- one without the headers a build would give it, or
+	// titled from its name otherwise than the build titles it. Requires
+	// SourceRoot.
+	SourceRootCheckOnly bool
+}
+
+// LinkConfigError is a LinkConfig, alone or with the rest of the
+// PublishConfig, that Run and NewPublisher refuse before anything is
+// published, or a document the config cannot resolve links for, which fails
+// that document. Ask for it with errors.As.
+type LinkConfigError struct {
+	// Field is the setting refused, as a path from PublishConfig, such as
+	// "Links.CheckLinksWarnOnly".
+	Field string
+	// Flag is the mark publish flag that sets Field.
+	Flag string
+	// Reason says what is wrong with it, and names any other setting
+	// involved.
+	Reason string
+	// Err is the cause, when there is one beyond the setting itself.
+	Err error
+}
+
+func (e *LinkConfigError) Error() string {
+	return fmt.Sprintf("%s (%s) %s", e.Field, e.Flag, e.Reason)
+}
+
+func (e *LinkConfigError) Unwrap() error { return e.Err }
+
+// validate refuses link settings that cannot be acted on, given the checks
+// they parse to.
+func (l LinkConfig) validate(checks page.LinkChecks) error {
+	// Tested on what was parsed rather than on the list, which can hold only
+	// empty values and still check nothing.
+	if l.CheckLinksWarnOnly && !checks.Any() {
+		return &LinkConfigError{
+			Field: "Links.CheckLinksWarnOnly", Flag: "--check-links-warn-only",
+			Reason: "requires Links.CheckLinks (--check-links) to name a kind of link: " +
+				"on its own no links are checked, so the silence means nothing",
+		}
+	}
+
+	roots := []struct {
+		field, flag, value string
+	}{
+		{"Links.StagedRoot", "--links-staged-root", l.StagedRoot},
+		{"Links.SourceRoot", "--links-source-root", l.SourceRoot},
+	}
+
+	if (l.StagedRoot == "") != (l.SourceRoot == "") {
+		set, unset := roots[0], roots[1]
+		if l.StagedRoot == "" {
+			set, unset = unset, set
+		}
+
+		return &LinkConfigError{
+			Field: set.field, Flag: set.flag,
+			Reason: fmt.Sprintf("requires %s (%s): one says where documents are read, "+
+				"the other where their links were written, and neither means anything alone",
+				unset.field, unset.flag),
+		}
+	}
+
+	if l.SourceRootCheckOnly && l.SourceRoot == "" {
+		return &LinkConfigError{
+			Field: "Links.SourceRootCheckOnly", Flag: "--links-source-root-check-only",
+			Reason: "requires Links.SourceRoot (--links-source-root): " +
+				"it says how the source tree is used, and without one there is none",
+		}
+	}
+
+	for _, root := range roots {
+		if root.value == "" {
+			continue
+		}
+
+		info, err := os.Stat(root.value)
+		if err != nil {
+			return &LinkConfigError{
+				Field: root.field, Flag: root.flag,
+				Reason: fmt.Sprintf("names no usable directory: %v", err), Err: err,
+			}
+		}
+
+		if !info.IsDir() {
+			return &LinkConfigError{
+				Field: root.field, Flag: root.flag,
+				Reason: fmt.Sprintf("names %s, which is not a directory", root.value),
+			}
+		}
+	}
+
+	return nil
+}
+
+// checkStaged is the directory under SourceRoot that stands for file's own, or
+// "" when no roots are set, and refuses a document outside StagedRoot.
+// Resolved against its own directory alone, its links would be answered by
+// the staging copy, which is what setting the roots is meant to stop.
+func (l LinkConfig) checkStaged(file string) (string, error) {
+	if l.StagedRoot == "" {
+		return "", nil
+	}
+
+	dir, ok := l.sourceDir(filepath.Dir(file))
+	if !ok {
+		return "", &LinkConfigError{
+			Field: "Links.StagedRoot", Flag: "--links-staged-root",
+			Reason: fmt.Sprintf("does not contain %s, so there is no telling where its links were written", file),
+		}
+	}
+
+	return dir, nil
+}
+
+// sourceDir is the directory under SourceRoot that stands for dir, and false
+// when no roots are set or dir is not under StagedRoot.
+func (l LinkConfig) sourceDir(dir string) (string, bool) {
+	if l.StagedRoot == "" {
+		return "", false
+	}
+
+	rel, ok := fspath.Under(l.StagedRoot, dir)
+	if !ok {
+		return "", false
+	}
+
+	return filepath.Join(l.SourceRoot, rel), true
+}
+
+// TrackingConfig is the page manifest --track-pages keeps, and what is done
+// about the pages it lists that a run no longer publishes.
+type TrackingConfig struct {
+	TrackPages   bool
+	ManifestPage string
+
+	// ManifestPageOptional publishes to a space where ManifestPage does not
+	// exist untracked, rather than failing the run with a
+	// *manifest.MissingPageError: as a first run of tracking would, with
+	// nothing found through an earlier mapping. The mapping is saved only if
+	// the page exists by the end of the run, so a run may publish the
+	// manifest page itself after the documents under it. Each space that
+	// ended untracked is in the report's Untracked, and logged as a warning.
+	// OnOrphan finds no orphans in such a space. Requires ManifestPage.
+	//
+	// With NoOverwrite, every existing page in such a space is skipped, not
+	// only on the first run but on every run for as long as the manifest page
+	// is missing: nothing records what mark last wrote there, so an edit made
+	// in Confluence cannot be told from none. Only pages the run creates are
+	// published.
+	ManifestPageOptional bool
+
+	ManifestPrefix string
+	OnOrphan       report.OnOrphan // report.OnOrphanReport (also ""), OnOrphanArchive or OnOrphanDelete
+	OrphanUnder    string
+
+	// Partial says Files and Paths name only some of the files of the pattern
+	// that publishes them, such as the files a change touched. Orphans and
+	// renamed files are then looked for among the tracked paths they name, not
+	// among those their pattern recorded, so a tracked file they do not name
+	// is left alone; and a page the run records keeps the pattern its entry,
+	// or the entry of the file it was renamed from, was recorded under.
+	//
+	// For Documents with a DocumentScope it says they are some of the scope's.
+	// Given the scope's other existing keys in DocumentKeys, the run covers
+	// the whole scope; without them, only the keys it publishes, and it leaves
+	// the scope's other pages alone. Documents without a scope take part in no
+	// orphan handling either way.
+	Partial bool
+
+	// NoOverwrite leaves alone a page edited in Confluence since mark last
+	// published it, which only the manifest remembers.
+	NoOverwrite bool
+
+	// RenameSimilarity, from 0 to 1, also follows a document renamed and
+	// edited in one change, which its content no longer matches exactly: a
+	// document of a DocumentScope under a new Key is taken for a gone key of
+	// the scope whose page's text is at least this alike to its own. 0, the
+	// default, follows only a rename with the same content. 0.6 is a good
+	// value: an ADR retitled, its status changed and a paragraph added scores
+	// about 0.8, one whose decision was rewritten under 0.4, and two
+	// different ADRs of one template under 0.05. Values outside 0 to 1 are
+	// refused, and so is one without TrackPages.
+	//
+	// It applies wherever the run knows which keys of the scope are gone: a
+	// run of the whole scope, or a partial one given DocumentKeys. Not to
+	// Files or Paths, nor to documents without a scope. Only documents found
+	// neither by their Key, their title nor their exact content take part,
+	// and only gone keys of the same scope and space that none of those
+	// takes. The text compared is the document's Markdown, without its
+	// headers, against the gone key's page as it is in Confluence, both as
+	// lowercased words without markup, by the Jaccard similarity of their
+	// runs of three words. A text of fewer than ten words is like nothing.
+	//
+	// A wrong match overwrites an unrelated page, so it is careful: each gone
+	// key is taken by one document at most, and only when the pair is at
+	// least this alike and clear by 0.1 of the next best for either, and of
+	// the document's closest other document in the run, so that a template's
+	// text shared by the whole scope pairs nothing; a close call follows
+	// nothing and is warned about. Under NoOverwrite a gone key
+	// whose page was edited in Confluence since mark wrote it, or that has no
+	// version to tell, is never taken. Each rename followed is logged and
+	// warned about on the document, naming both keys and the score, with
+	// report.WarningRename.
+	//
+	// It costs one read of each gone key's page, once a run, and only when
+	// some document has no page of its own to go to, and one more of a page
+	// taken, at its document's turn; a run with nothing to match makes no
+	// request for it.
+	RenameSimilarity float64
+}
+
+// RenderingConfig is how a document becomes storage format: diagrams,
+// formulas, features, images and the page header.
+type RenderingConfig struct {
+	DropH1          bool
+	StripLinebreaks bool
+	MermaidEngine   mermaid.EngineKind
+	MermaidScale    float64
+	// MermaidOutput, D2Output and MathOutput are the image each kind of
+	// picture is published as; the zero value is PNG.
+	MermaidOutput imageformat.Format
+	MermaidBundle bool
+	D2Output      imageformat.Format
+	// D2Scale multiplies a d2 PNG's pixels, or the size the page displays a
+	// d2 SVG at. Zero, like a zero MermaidScale or MathScale, is the
+	// renderer's default.
+	D2Scale        float64
+	D2BundleRemote bool
+	D2Layout       string // the engine every diagram is laid out with; see d2.Options.Layout
+	MathOutput     imageformat.Format
+	MathScale      float64
+	// Features is the optional features to compile with, each a name from
+	// markdown.KnownFeatures. Nil or empty is none of them, as is "none" on
+	// its own; it is not the command line's default, which is
+	// markdown.DefaultFeatures.
+	Features []string
+	// ImageAlign is the alignment of every image in a document that sets no
+	// Image-Align header of its own: "left", "center" or "right", in any case,
+	// or empty for none.
+	ImageAlign string
+	// ImageMaxWidth caps the width, in pixels, that attached images and
+	// rendered diagrams are displayed at; 0 is no limit.
+	ImageMaxWidth    int
 	AttachReferenced bool
-	IncludePath      string
+	// AttachmentRoot is how far the files a document names may reach, with
+	// symlinks followed: its Attachment: headers, images, files links point
+	// at with AttachReferenced, files macros name, and a d2 diagram's imports
+	// and images. A file outside it fails the document with
+	// attachment.ErrOutsideProject. Empty is the default boundary, the
+	// document's directory or the working directory, or a Document's FS;
+	// attachment.BoundaryDocument is the document's directory alone; anything
+	// else is a directory on disk, which must exist, and which a Document with
+	// an FS is refused under. Either narrows the default and never widens it:
+	// a file has to be inside both. Includes keep their own boundary, which
+	// IncludePath widens, and a Markdown PageHeader's images the default.
+	AttachmentRoot attachment.Boundary
+	IncludePath    string
+	// PageHeader is a template placed at the top of every page: Markdown
+	// when it has a Markdown extension, storage format otherwise.
+	PageHeader string
+}
 
-	// Output is the writer used for result output (e.g. published page URLs,
-	// compiled HTML). If nil, output is discarded; the CLI sets this to
-	// os.Stdout.
+// DefaultRendering returns the rendering settings mark's command line uses
+// when none of its rendering flags are given: the default features, mermaid
+// drawn in Chrome, every picture published as PNG, and each scale at its
+// renderer's default. The zero RenderingConfig differs in its features, which
+// it leaves all off.
+func DefaultRendering() RenderingConfig {
+	return RenderingConfig{
+		MermaidEngine: mermaid.EngineChrome,
+		MermaidScale:  1.0,
+		MermaidOutput: imageformat.PNG,
+		D2Output:      imageformat.PNG,
+		D2Scale:       1.0,
+		MathOutput:    imageformat.PNG,
+		MathScale:     2.0,
+		Features:      markdown.DefaultFeatures(),
+	}
+}
+
+// ReportConfig is what a run says about itself. It is written to Output, or
+// to PublishConfig.Output when Output is nil.
+type ReportConfig struct {
+	OutputFormat report.Format
+
+	// Output, when set, is where Run writes its report, so that it can be read
+	// apart from what PublishConfig.Output carries. PublishConfig.Output then
+	// keeps the page URLs and the compiled bodies of a compile-only or dry
+	// run in every format, rather than giving them up to a json or github
+	// report that has to stay parseable. In the url format, whose report is
+	// the list of URLs, each URL is written to both. The report is written on
+	// the way out of every run that gets as far as publishing, whether or not
+	// it then fails. Run does not close it.
+	//
+	// Nil writes the report to PublishConfig.Output with everything else.
+	// Setting it to PublishConfig.Output itself mixes the two streams again:
+	// give it a writer of its own.
 	Output io.Writer
+
+	// SourcePath, when set, names the file a document was made from, such as
+	// the template generated Markdown came from, given the path mark read it
+	// from. The json report gives it as each page's and orphan's source, and
+	// the github report annotates it, so the annotation lands on a file in
+	// the pull request. An orphan's path is its manifest key: slash-separated,
+	// relative to the working directory for a file under it and absolute for
+	// one outside it. An empty result, or file itself, means the document is
+	// its own source. It is asked about each file once: for the report,
+	// except in the url format, which names no files, and for the *FileError
+	// of a file that fails, in every format.
+	SourcePath func(file string) string
 }
 
 // output returns the configured writer, falling back to io.Discard so that
 // library callers that do not set Output receive no implicit stdout writes.
-func (c Config) output() io.Writer {
+func (c PublishConfig) output() io.Writer {
 	if c.Output != nil {
 		return c.Output
 	}
 	return io.Discard
 }
 
-// readOnly reports whether this run may leave Confluence untouched. A compile
-// prints the body it would have sent and stops; a dry run reports what it would
-// have done. Neither publishes anything, so neither may delete, archive or
-// reorder either -- a guard that asks only about --dry-run is one --compile-only
-// walks straight past.
-func (c Config) readOnly() bool {
-	return c.DryRun || c.CompileOnly
+// reportOutput is where Run writes its report.
+func (c Config) reportOutput() io.Writer {
+	if c.Report.Output != nil {
+		return c.Report.Output
+	}
+
+	return c.output()
 }
 
-// isPositiveScale reports whether scale is a number a diagram can be multiplied
-// by. Written as "> 0" rather than "not <= 0" on purpose: NaN fails every
-// comparison it is given, so a check phrased the other way round lets it
-// through, and an infinite scale passes one outright.
-func isPositiveScale(scale float64) bool {
-	return scale > 0 && !math.IsInf(scale, 0)
+// resources are what one run starts and shuts down again: the browser and
+// mermaid engine its pictures are drawn in, each launched by the first picture
+// that needs it.
+type resources struct {
+	browser *chrome.Browser
+	mermaid *mermaid.Engine
 }
 
-// isScaleOrDefault is isPositiveScale for a field whose zero value means the
-// renderer's default.
-func isScaleOrDefault(scale float64) bool {
-	return scale == 0 || isPositiveScale(scale)
+// newResources creates them for the mermaid engine kind names, starting
+// nothing yet.
+func newResources(ctx context.Context, kind mermaid.EngineKind) (*resources, error) {
+	engine, err := mermaid.NewEngineContext(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+
+	return &resources{browser: chrome.NewBrowser(), mermaid: engine}, nil
 }
 
-// Run processes all files matching Config.Files and publishes them to
-// Confluence, and is RunContext with a context that is never cancelled.
-func Run(config Config) error {
-	return RunContext(context.Background(), config)
-}
-
-// RunContext is Run, stoppable.
-//
-// Cancellation is checked between files and before the second pass, so a run
-// stops at the next boundary rather than part way through publishing a page --
-// which is the one place stopping would leave a page half written. Nothing
-// inside a file sees it: the Confluence client builds its own requests without
-// it, so neither a request in flight nor the backoff before retrying one is cut
-// short, and neither is a diagram being drawn.
-//
-// Whatever the run did before it stopped stands, including the page manifest,
-// which is saved on the way out as it is for any other ending.
-func RunContext(ctx context.Context, config Config) (err error) {
-	// The browser is shared for the life of the process and is started lazily
-	// by the first diagram or formula. A library caller has no other way to
-	// know it exists, so a run that started one shuts it down -- the CLI
-	// included, which relies on this rather than calling Cleanup itself.
-	defer Cleanup()
-
-	return run(ctx, config)
+func (r *resources) close() {
+	r.browser.Close()
+	r.mermaid.Close()
 }
 
 // prepare checks the settings that decide how a document is rendered and what
-// is done about its links, and sets up the mermaid engine they name. Run and
-// ProcessFile both start here, so that a library caller publishing one file is
-// held to the same settings, and told the same thing about them, as a run is:
-// before this was shared, ProcessFile checked none of it, drew diagrams with
-// whatever engine happened to be current rather than the one asked for, and
-// published a PNG for a MermaidOutput it did not recognise.
-func (c Config) prepare() (page.LinkChecks, error) {
-	// The engine is chosen before anything is published, because it is built
-	// lazily and shared: a diagram already drawn is not drawn again to match.
-	if err := mermaid.UseEngine(c.MermaidEngine); err != nil {
+// is done about its links, for Run and NewPublisher alike.
+func (c PublishConfig) prepare() (page.LinkChecks, error) {
+	if err := c.Rendering.validate(); err != nil {
 		return page.LinkChecks{}, err
 	}
 
-	// Checked here as well as in the CLI, because Config is a public API and a
-	// library caller reaches this without passing a flag at all. A value the
-	// renderer does not know falls to its default branch, so an unrecognised
-	// format publishes a PNG without a word -- taking a bundle asked for
-	// alongside it down with it. An empty value is not that: it is a caller
-	// that never set the field, and it means the PNG mark has always published.
-	switch c.MermaidOutput {
-	case "", "png", "svg":
-		// ok
-	default:
-		return page.LinkChecks{}, fmt.Errorf(
-			"invalid MermaidOutput %q: expected \"png\", \"svg\", or \"\" for the default",
-			c.MermaidOutput,
-		)
+	// Every other mode writes to Confluence, or reads it to say what it would
+	// write.
+	if c.Mode.Offline && !c.Mode.CompileOnly {
+		return page.LinkChecks{}, errors.New("Mode.Offline requires Mode.CompileOnly: only a compile can run without Confluence")
 	}
 
-	if c.MermaidBundle && c.MermaidOutput != "svg" {
-		return page.LinkChecks{}, errors.New(
+	// A page with no Content-Appearance of its own takes this one, and one
+	// that does not parse would fail every such page in turn.
+	if _, err := metadata.ParseContentAppearance(string(c.Page.ContentAppearance)); err != nil {
+		return page.LinkChecks{}, fmt.Errorf("invalid ContentAppearance: %w", err)
+	}
+
+	checks, err := page.ParseLinkChecks(c.Links.CheckLinks)
+	if err != nil {
+		return page.LinkChecks{}, &LinkConfigError{
+			Field: "Links.CheckLinks", Flag: "--check-links", Reason: "is not usable: " + err.Error(), Err: err,
+		}
+	}
+
+	if err := c.Links.validate(checks); err != nil {
+		return page.LinkChecks{}, err
+	}
+
+	return checks, nil
+}
+
+// Validate checks the settings each document is published with, as Run and
+// NewPublisher do before anything else, without a connection or any
+// documents. It does look on disk for Links.StagedRoot, Links.SourceRoot and
+// a directory Rendering.AttachmentRoot names, so call it once they exist. A
+// link setting it refuses is a *LinkConfigError. Run checks the settings
+// about the run as a whole as well, which this does not.
+func (c PublishConfig) Validate() error {
+	_, err := c.prepare()
+
+	return err
+}
+
+// attachmentRootSetting names RenderingConfig.AttachmentRoot to the library
+// caller and on the command line, as the attachment package does.
+const attachmentRootSetting = "Rendering.AttachmentRoot (--attachment-root)"
+
+// warnAttachmentRoot says when AttachmentRoot is the keyword "document"
+// and a directory of that name is in the working directory, where a relative
+// path root is looked for: the keyword holds each document to its own
+// directory, which is not what someone naming that directory meant.
+func (r RenderingConfig) warnAttachmentRoot(ctx context.Context) {
+	if r.AttachmentRoot != attachment.BoundaryDocument {
+		return
+	}
+
+	info, err := os.Stat(string(attachment.BoundaryDocument))
+	if err != nil || !info.IsDir() {
+		return
+	}
+
+	logctx.From(ctx).Warn().Msgf(
+		"%s %q holds each document to its own directory, not to the directory %q here; name that directory %q",
+		attachmentRootSetting, string(attachment.BoundaryDocument), string(attachment.BoundaryDocument),
+		"."+string(filepath.Separator)+string(attachment.BoundaryDocument),
+	)
+}
+
+// validate refuses rendering settings the renderers cannot act on.
+func (r RenderingConfig) validate() error {
+	// Checked whether or not mermaid is enabled: the engine is made for every
+	// run, and refuses a name it does not know.
+	if err := mermaid.CheckEngine(r.MermaidEngine); err != nil {
+		return err
+	}
+
+	// Checked here as well as by the renderers, so that a value they do not
+	// know fails the run before anything is published rather than at its
+	// first picture. Compared as written: imageformat.Parse is for what a
+	// person typed. Empty is a field nobody set, and means PNG.
+	for _, output := range []struct {
+		field string
+		value imageformat.Format
+	}{
+		{"MermaidOutput", r.MermaidOutput},
+		{"D2Output", r.D2Output},
+		{"MathOutput", r.MathOutput},
+	} {
+		if output.value != "" && !output.value.Valid() {
+			return fmt.Errorf(
+				"invalid %s %q: expected \"png\", \"svg\", or \"\" for the default",
+				output.field, output.value,
+			)
+		}
+	}
+
+	if err := d2.ValidateLayout(r.D2Layout); err != nil {
+		return fmt.Errorf("invalid D2Layout: %w", err)
+	}
+
+	if err := r.AttachmentRoot.Validate(); err != nil {
+		return fmt.Errorf("invalid %s: %w", attachmentRootSetting, err)
+	}
+
+	if r.MermaidBundle && r.MermaidOutput != imageformat.SVG {
+		return errors.New(
 			"MermaidBundle needs MermaidOutput \"svg\": " +
 				"there is nowhere in a PNG to keep the diagram's source",
 		)
 	}
 
-	// The same for d2, and for the same reason: an unrecognised format falls to
-	// the renderer's PNG branch, publishing one without a word about the SVG
-	// that was asked for. An empty value is a caller that never set the field,
-	// and means the PNG mark has always published.
-	switch c.D2Output {
-	case "", "png", "svg":
-		// ok
-	default:
-		return page.LinkChecks{}, fmt.Errorf(
-			"invalid D2Output %q: expected \"png\", \"svg\", or \"\" for the default",
-			c.D2Output,
+	// A name that switches nothing on is a feature the caller asked for and
+	// would not get, and the command line refuses the same lists. Ahead of the
+	// scales, which are checked by what the list switches on.
+	if err := rendercheck.Features(r.Features, markdown.KnownFeatures()); err != nil {
+		return fmt.Errorf("invalid Features: %w", err)
+	}
+
+	// Zero is each renderer's default scale, so a Config that never set the
+	// field draws what the command line draws. A negative, NaN or infinite
+	// scale draws nothing, and is refused here rather than part way through a
+	// run, when the first diagram reaches the browser. Only checked for an
+	// enabled feature, since nothing else reads the field.
+	for _, scale := range []struct {
+		feature, field string
+		value          float64
+	}{
+		{"mermaid", "MermaidScale", r.MermaidScale},
+		{"d2", "D2Scale", r.D2Scale},
+		{"math", "MathScale", r.MathScale},
+	} {
+		if r.enabled(scale.feature) && !rendercheck.IsScaleOrDefault(scale.value) {
+			return fmt.Errorf(
+				"invalid %s %v: expected a finite number greater than 0, or 0 for the default, with the %s feature enabled",
+				scale.field, scale.value, scale.feature,
+			)
+		}
+	}
+
+	// The one alignment every document shares, so a value no image can take
+	// fails the run here rather than at each document's compile, which comes
+	// after its page is created. Read as the Image-Align header is, where
+	// nothing but space is no alignment.
+	if align, ok := rendercheck.ImageAlign(r.ImageAlign); !ok && align != "" {
+		return fmt.Errorf(
+			"invalid ImageAlign %q: expected \"left\", \"center\", \"right\", or \"\" for none",
+			r.ImageAlign,
 		)
 	}
 
-	// Zero is the field a caller never set, which for a scale is not a default
-	// but a diagram rendered at nothing. Only checked where diagrams are drawn
-	// at all, since a configuration that never turns d2 on carries the field
-	// past every code path that reads it.
-	// Not a plain "> 0": NaN fails every comparison, so NaN <= 0 is false and it
-	// would pass a check written that way, and an infinite scale passes one
-	// outright. Either reaches Chrome as a screenshot scale it cannot use, or
-	// multiplies an SVG's size into something that is not a number of pixels.
-	if slices.Contains(c.Features, "d2") && !isPositiveScale(c.D2Scale) {
-		return page.LinkChecks{}, fmt.Errorf(
-			"invalid D2Scale %v: expected a finite number greater than 0 with the d2 feature enabled",
-			c.D2Scale,
+	if !rendercheck.IsImageMaxWidth(r.ImageMaxWidth) {
+		return fmt.Errorf(
+			"invalid ImageMaxWidth %d: expected a width in pixels, or 0 for no limit",
+			r.ImageMaxWidth,
 		)
 	}
 
-	// Mermaid and math take the same numbers, with one difference: zero is
-	// their default rather than an error. Mermaid is on by default, so refusing
-	// zero would refuse every Config that never heard of the field; math has
-	// always drawn a zero scale at its default of 2, and a caller relying on
-	// that is not wrong. What neither has ever been able to draw is a negative,
-	// NaN or infinite scale, and those are refused here rather than part way
-	// through a run, when the first diagram reaches the browser.
-	if slices.Contains(c.Features, "mermaid") && !isScaleOrDefault(c.MermaidScale) {
-		return page.LinkChecks{}, fmt.Errorf(
-			"invalid MermaidScale %v: expected a finite number greater than 0, or 0 for the default, with the mermaid feature enabled",
-			c.MermaidScale,
-		)
-	}
-
-	if slices.Contains(c.Features, "math") && !isScaleOrDefault(c.MathScale) {
-		return page.LinkChecks{}, fmt.Errorf(
-			"invalid MathScale %v: expected a finite number greater than 0, or 0 for the default, with the math feature enabled",
-			c.MathScale,
-		)
-	}
-
-	if c.CheckLinksWarnOnly && len(c.CheckLinks) == 0 {
-		return page.LinkChecks{}, fmt.Errorf(
-			"--check-links-warn-only requires --check-links: " +
-				"on its own no links are checked, so the silence means nothing",
-		)
-	}
-
-	return page.ParseLinkChecks(c.CheckLinks)
+	return nil
 }
 
-// The error result is named so the deferred report write below can see, and
-// replace, what the run is returning. Without it the closure assigned to a
-// local err that no return statement read, and a failed write went unheard.
-func run(ctx context.Context, config Config) (err error) {
+// enabled reports whether --features turns feature on.
+func (r RenderingConfig) enabled(feature string) bool {
+	return slices.Contains(r.Features, feature)
+}
+
+// ErrPartialPattern is returned, wrapped, by Run for a partial run that
+// archives or deletes orphans (Tracking.Partial with Tracking.OnOrphan
+// archive or delete) and is given a Files pattern holding glob syntax. Such a
+// pattern reaches every tracked file it matches, those another job publishes
+// included, and on a checkout holding only some files reads the rest as
+// deleted; only the exact paths of Paths, or a Files naming one file, say
+// which files the run is about.
+var ErrPartialPattern = errors.New("a partial run that archives or deletes orphans takes exact paths, not a pattern")
+
+// runFiles is the files a run publishes: those the glob matches, then each of
+// paths that exists, as it is written, once.
+func runFiles(glob string, paths []string) ([]string, error) {
+	var files []string
+	if glob != "" || len(paths) == 0 {
+		matched, err := doublestar.FilepathGlob(glob)
+		if err != nil {
+			return nil, err
+		}
+		files = matched
+	}
+
+	listed := make(map[string]bool, len(files))
+	for _, file := range files {
+		listed[manifest.Key(file)] = true
+	}
+
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// Named all the same: a deleted file a partial run looks for.
+			continue
+		case err != nil:
+			return nil, err
+		case info.IsDir():
+			return nil, fmt.Errorf("%s is a directory: Paths names files", path)
+		}
+
+		if key := manifest.Key(path); !listed[key] {
+			listed[key] = true
+			files = append(files, path)
+		}
+	}
+
+	return files, nil
+}
+
+// Run processes all files matching Config.Files or named in Config.Paths, and
+// Config.Documents, and publishes them to Confluence.
+//
+// Every Confluence request the run makes carries ctx, so cancelling it cuts
+// short a read in flight and the backoff before retrying any request, and the
+// file being published fails at its next request instead of running to the
+// end. The run then stops, as it does for any file that fails, without
+// starting the next; ctx is also checked between files and before the second
+// pass. A write already sent is given a short grace to answer, so that what
+// it did is recorded, and is not undone; a page can still be left part way
+// through: created without its attachments, or updated without its labels.
+// The next run completes it. A diagram being drawn is not interrupted, only
+// bounded by its own render timeout. The unwatching --watch=false does as the
+// run ends sees it too: pages not unwatched yet stay watched, and are named in
+// a warning.
+//
+// Whatever the run did before it stopped stands. The page manifest and the run
+// report are still written on the way out, as for any other ending; the
+// manifest's save is made under a context of its own, detached from ctx, since
+// a save that inherited the cancellation would be refused before it was sent
+// and the mapping for every page already published would be lost with it.
+//
+// The browsers diagrams and formulas are drawn in belong to the run: started
+// by the first picture that needs one, and shut down before this returns.
+func Run(ctx context.Context, config Config) (err error) {
+	// err is named so the deferred report write below can see, and replace,
+	// what the run is returning.
 	// Settings are checked before anything else happens. A value that cannot be
 	// acted on should be said so plainly, not after a glob has been resolved
 	// and a connection opened -- and least of all part way through publishing.
@@ -283,28 +867,35 @@ func run(ctx context.Context, config Config) (err error) {
 	// combination that merely does nothing, and that nobody would read anything
 	// into, is a warning.
 
-	linkChecks, err := config.prepare()
+	checks, err := config.prepare()
 	if err != nil {
 		return err
 	}
 
 	// The rest is about the run as a whole -- the report written at the end of
-	// it and the manifest kept across runs -- so ProcessFile, which has
+	// it and the manifest kept across runs -- so a Publisher, which has
 	// neither, does not ask.
-	outputFormat, err := report.ParseFormat(config.OutputFormat)
+	outputFormat, err := report.ParseFormat(string(config.Report.OutputFormat))
 	if err != nil {
 		return err
 	}
 
-	onOrphan, err := page.ParseOnOrphan(config.OnOrphan)
+	onOrphan, err := report.ParseOnOrphan(string(config.Tracking.OnOrphan))
 	if err != nil {
 		return err
+	}
+
+	// A value no run could use is reported before what else it needs, as
+	// OnOrphan is: adding --track-pages would only lead to this error next.
+	manifestPrefix, err := manifest.NormalizePropertyKeyPrefix(config.Tracking.ManifestPrefix)
+	if err != nil {
+		return fmt.Errorf("invalid Tracking.ManifestPrefix (--manifest-prefix): %w", err)
 	}
 
 	// Removing a page needs to know mark put it there, and only the manifest
 	// knows that. Without it the flag could only guess from titles, which is
 	// not a guess worth making about deletion.
-	if onOrphan != page.OnOrphanReport && !config.TrackPages {
+	if onOrphan != report.OnOrphanReport && !config.Tracking.TrackPages {
 		return fmt.Errorf(
 			"--on-orphan %s requires --track-pages: "+
 				"only the page manifest knows which pages mark published",
@@ -312,69 +903,134 @@ func run(ctx context.Context, config Config) (err error) {
 		)
 	}
 
-	if config.NoOverwrite && !config.TrackPages {
+	if config.ParentsFromPath && config.ParentsFromPathRoot == "" &&
+		config.Files == "" && len(config.Paths) > 0 {
+		return errors.New("--parents-from-path with only a list of paths needs --parents-from-path-root: " +
+			"there is no --files pattern to take the root from")
+	}
+
+	if config.Tracking.Partial && !config.Tracking.TrackPages {
+		return errors.New("--partial requires --track-pages: " +
+			"it is about the page manifest, which only --track-pages keeps")
+	}
+
+	if config.Tracking.Partial && onOrphan != report.OnOrphanReport && globpattern.HasMeta(filepath.ToSlash(config.Files)) {
+		return fmt.Errorf(
+			"Tracking.OnOrphan (--on-orphan) %s with Tracking.Partial (--partial) and Files (--files) %q: %w; "+
+				"name the files in Paths (--files-from), or give Files as one file",
+			onOrphan, config.Files, ErrPartialPattern,
+		)
+	}
+
+	if similarity := config.Tracking.RenameSimilarity; similarity != 0 {
+		if !(similarity > 0 && similarity <= 1) {
+			return fmt.Errorf("Tracking.RenameSimilarity %v is not a similarity: it is from 0 to 1, 0 for none", similarity)
+		}
+		if !config.Tracking.TrackPages {
+			return errors.New("Tracking.RenameSimilarity requires Tracking.TrackPages: " +
+				"a rename is followed from the key the page manifest recorded")
+		}
+	}
+
+	if config.Tracking.NoOverwrite && !config.Tracking.TrackPages {
 		return fmt.Errorf("--no-overwrite requires --track-pages: " +
 			"the version mark last published is remembered in the page manifest")
 	}
 
-	if config.ManifestPage != "" && !config.TrackPages {
+	if config.Tracking.ManifestPageOptional && strings.TrimSpace(config.Tracking.ManifestPage) == "" {
+		return fmt.Errorf("--manifest-page-optional (Tracking.ManifestPageOptional) requires " +
+			"--manifest-page (Tracking.ManifestPage): it says what to do when that page is missing")
+	}
+
+	if config.Tracking.ManifestPage != "" && !config.Tracking.TrackPages {
 		return fmt.Errorf("--manifest-page requires --track-pages: " +
 			"it says where the page manifest is kept, and nothing else keeps one")
 	}
 
-	if config.ManifestPrefix != "" && config.ManifestPrefix != manifest.PropertyKeyPrefix {
-		if !config.TrackPages {
-			return fmt.Errorf("--manifest-prefix requires --track-pages: " +
-				"it names the page manifest's properties, and nothing else keeps one")
-		}
-		if err := manifest.ValidatePropertyKeyPrefix(config.ManifestPrefix); err != nil {
-			return fmt.Errorf("--manifest-prefix: %w", err)
-		}
+	if manifestPrefix != manifest.PropertyKeyPrefix && !config.Tracking.TrackPages {
+		return fmt.Errorf("--manifest-prefix requires --track-pages: " +
+			"it names the page manifest's properties, and nothing else keeps one")
 	}
 
-	api := confluence.NewAPI(config.BaseURL, config.Username, config.Password, config.InsecureSkipTLSVerify)
-	// An update refused as a conflict is retried against the page's current
-	// version, which overwrites whatever changed it. --no-overwrite exists to
-	// stop exactly that, so under it the retry goes ahead only when nobody else
-	// has written to the page.
-	api.KeepConcurrentEdits = config.NoOverwrite
-
-	// Folder resolutions are cached in a package-level map that outlives this
-	// call, so a second run in the same process -- against another instance,
-	// even -- would otherwise start with the first run's answers.
-	page.ResetFolderCache()
-
-	files, err := doublestar.FilepathGlob(config.Files)
-	if err != nil {
+	if err := config.checkDocuments(ctx); err != nil {
 		return err
 	}
 
-	if len(files) == 0 {
-		msg := "no files matched"
-		if config.CI {
-			log.Warn().Msg(msg)
-		} else {
-			return errors.New(msg)
+	api := config.Connection.api(confluence.Options{
+		// An update refused as a conflict is retried against the page's
+		// current version, which overwrites whatever changed it.
+		// --no-overwrite exists to stop exactly that, so under it the retry
+		// goes ahead only when nobody else has written to the page.
+		KeepConcurrentEdits: config.Tracking.NoOverwrite,
+		Unwatch:             config.Unwatch,
+	})
+	// Deferred, so that a run that fails partway still unwatches what it wrote.
+	// An interrupted run does not: it warns which pages stay watched.
+	defer api.UnwatchWritten(ctx)
+
+	// Documents alone need no glob, and an empty one matches nothing.
+	var files []string
+	if config.namesFiles() || len(config.Documents) == 0 {
+		files, err = runFiles(config.Files, config.Paths)
+		if err != nil {
+			return err
+		}
+
+		if len(files) == 0 {
+			msg := "no files matched"
+			if config.CI {
+				logctx.From(ctx).Warn().Msg(msg)
+			} else {
+				return errors.New(msg)
+			}
 		}
 	}
 
-	// The standard library is a fixed set of templates that does not depend on
-	// the file being processed, so it is built once for the whole run rather
-	// than once per file. Building it cannot reach the network -- the "user"
-	// template func captures the API but is only invoked during rendering.
-	std, err := stdlib.New(api)
-	if err != nil {
-		return fmt.Errorf("unable to retrieve standard library: %w", err)
-	}
-
-	// Read once and before anything is published: a file that cannot be parsed
-	// should not be discovered halfway through a repository.
-	globalProperties, err := page.LoadGlobalProperties(config.GlobalProperties)
-	if err != nil {
+	if err := config.checkUnscopedOrphans(ctx, onOrphan, files); err != nil {
 		return err
 	}
 
-	checker := page.NewLinkChecker(linkChecks)
+	run, err := indexInputs(files, config.Documents)
+	if err != nil {
+		return err
+	}
+	inputs, documents := run.all, run.documents
+
+	// A document the staged root does not contain is refused before any is
+	// published, rather than part way through the run.
+	for _, in := range inputs {
+		if _, err := config.Links.checkStaged(in.file); err != nil {
+			return err
+		}
+	}
+
+	// Every document would be published over the one page in turn, and only
+	// the last would be left on it.
+	if config.Page.PageID != "" && len(inputs) > 1 {
+		if len(documents) > 0 {
+			return fmt.Errorf(
+				"--url names one page, but the run has %d documents: give it the one document to publish there",
+				len(inputs),
+			)
+		}
+
+		named := files
+		if len(named) > 3 {
+			named = append(slices.Clone(named[:3]), "...")
+		}
+		return fmt.Errorf(
+			"--url names one page, but --files matched %d files (%s): name the one file to publish there",
+			len(files), strings.Join(named, ", "),
+		)
+	}
+
+	publisher, err := newPublisher(ctx, api, config.PublishConfig, checks)
+	if err != nil {
+		return err
+	}
+	defer publisher.Close()
+
+	pub := publisher.run
 
 	// What the run did, for whatever is reading the output rather than the log.
 	results := report.New()
@@ -383,6 +1039,10 @@ func run(ctx context.Context, config Config) (err error) {
 	// document's own is recorded against that document, and a manifest save
 	// that failed is recorded where it failed.
 	var reported []error
+
+	// Asked once a file: a failed file's error and the report both name its
+	// source. A Document's own Source answers before SourcePath is asked.
+	sourcePath := onceEach(sourcesOf(inputs, config.Report.SourcePath))
 
 	// Written on the way out, whatever the way out is. It used to be written at
 	// the end of a successful run only, so --output-format json produced zero
@@ -402,14 +1062,20 @@ func run(ctx context.Context, config Config) (err error) {
 			results.AddError(err.Error())
 		}
 
-		if writeErr := results.Write(config.output(), outputFormat); writeErr != nil {
+		pub.flushWarnings()
+
+		if outputFormat != report.FormatURL {
+			results.SetSources(sourcePath)
+		}
+
+		if writeErr := results.Write(config.reportOutput(), outputFormat); writeErr != nil {
 			if err == nil {
 				err = fmt.Errorf("unable to write the run report: %w", writeErr)
 
 				return
 			}
 
-			log.Error().Err(writeErr).Msg("unable to write the run report")
+			logctx.From(ctx).Error().Err(writeErr).Msg("unable to write the run report")
 		}
 	}()
 
@@ -417,25 +1083,28 @@ func run(ctx context.Context, config Config) (err error) {
 	// page is found, which is not something to switch on under anyone without
 	// their say-so.
 	var tracker *manifest.Store
-	if config.TrackPages {
+	if config.Tracking.TrackPages {
 		// A run that publishes nothing resolves exactly as a real one does --
 		// otherwise its preview is fiction -- and resolving records what it
 		// finds. The store it gets cannot write, which is a guard that holds
 		// however it is used.
-		if config.readOnly() {
+		if config.Mode.readOnly() {
 			tracker = manifest.NewReadOnlyStore(api)
 		} else {
 			tracker = manifest.NewStore(api)
 		}
-		tracker.SetManifestPage(config.ManifestPage)
-		if err := tracker.SetPropertyKeyPrefix(config.ManifestPrefix); err != nil {
-			return fmt.Errorf("--manifest-prefix: %w", err)
+		tracker.SetManifestPage(config.Tracking.ManifestPage)
+		tracker.SetPartial(config.Tracking.Partial)
+		tracker.SetManifestPageOptional(config.Tracking.ManifestPageOptional)
+		// Normalised above, so this cannot fail.
+		if err := tracker.SetPropertyKeyPrefix(manifestPrefix); err != nil {
+			return err
 		}
-		if config.PageID != "" {
+		if config.Page.PageID != "" {
 			// The mapping is keyed on a source path within a space, and neither
 			// is known when publishing straight to a page id. Better said once
 			// than discovered later as a manifest with holes in it.
-			log.Warn().Msg(
+			logctx.From(ctx).Warn().Msg(
 				"--track-pages has no effect together with a page id: " +
 					"the mapping is per space and per file, and neither applies here",
 			)
@@ -459,14 +1128,32 @@ func run(ctx context.Context, config Config) (err error) {
 		if tracker == nil {
 			return
 		}
-		if err := tracker.Save(); err != nil {
-			log.Error().Err(err).Msg("unable to save page manifest")
+
+		// A run stopped by ctx still saves: what the manifest records was
+		// published, and is worth keeping however the run ends. Under ctx
+		// itself the save would be refused before a byte was sent, or cut
+		// short half-written by a signal arriving during it, so it goes out
+		// under a context that keeps ctx's values and drops its cancellation,
+		// whether or not ctx has ended yet. A second signal, which ends the
+		// process outright, is what stops a save that hangs; the transport's
+		// own timeouts bound it otherwise. When the run got as far as the
+		// explicit save below, that one was made under the same detached
+		// context, has already written everything unless it failed, and this
+		// one then sends nothing.
+		if err := tracker.Save(context.WithoutCancel(ctx)); err != nil {
+			logctx.From(ctx).Error().Err(err).Msg("unable to save page manifest")
 
 			// Only when the explicit save did not already fail: that one is
 			// in the report, and this is the same failure a second time.
 			if saveErr == nil {
 				results.AddError(fmt.Sprintf("unable to save page manifest: %v", err))
 			}
+		}
+
+		// After the save, which keeps the mapping of a space whose manifest
+		// page this run published, so that space is not reported.
+		for _, space := range tracker.UntrackedSpaces() {
+			results.AddUntracked(report.Untracked{Space: space, ManifestPage: strings.TrimSpace(config.Tracking.ManifestPage)})
 		}
 	}()
 
@@ -479,7 +1166,23 @@ func run(ctx context.Context, config Config) (err error) {
 		// The whole file set is known before any of it is processed, which is
 		// what lets a recorded path missing from the run be read as a rename
 		// rather than a guess made one document at a time.
-		tracker.SetRunFiles(config.Files, files)
+		//
+		// A pattern that matched nothing, let through by CI, is not the run's
+		// scope when documents are published beside it: they would keep the
+		// space from looking empty, and every page the pattern published would
+		// read as an orphan.
+		if len(files) > 0 || len(documents) == 0 {
+			tracker.SetRunFiles(config.Files, files)
+		}
+		tracker.SetRunPaths(config.Paths)
+		if len(documents) > 0 {
+			keys := make([]string, 0, len(documents))
+			for _, in := range documents {
+				keys = append(keys, in.key)
+			}
+			tracker.SetRunDocuments(config.DocumentScope, keys)
+		}
+		tracker.SetScopeKeys(config.DocumentScope, config.DocumentKeys)
 	}
 
 	// A link is resolved by finding the page it points at, so a document linking
@@ -489,19 +1192,71 @@ func run(ctx context.Context, config Config) (err error) {
 	// Not on a dry run or a compile: nothing is published, so nothing a link is
 	// waiting for will come to exist, and the wait is worth reporting instead.
 	var deferrals *page.Deferrals
-	if !config.DryRun && !config.CompileOnly {
+	if !config.Mode.readOnly() {
 		deferrals = page.NewDeferrals()
 	}
 
 	// Where the files sit says where the pages go, when asked. Laid out once
-	// from the run's own files, so that every document's parents, a directory's
-	// title and the pages standing for directories all come from the one list.
+	// from the run's own files and documents, so that every document's
+	// parents, a directory's title and the pages standing for directories all
+	// come from the one list.
 	var hierarchy *page.Hierarchy
 	if config.ParentsFromPath {
-		hierarchy, err = newHierarchy(config, files)
+		hierarchy, err = buildHierarchy(config, run)
 		if err != nil {
 			return err
 		}
+
+		pub.directoryKeys = documentDirectoryKeys(hierarchy, run, config.DocumentScope)
+		if tracker != nil && len(pub.directoryKeys) > 0 {
+			tracker.SetRunDocuments(config.DocumentScope, slices.Sorted(maps.Values(pub.directoryKeys)))
+		}
+	}
+
+	pub.tracker = tracker
+	pub.ancestryTracker = ancestryTracker
+	pub.deferrals = deferrals
+	pub.publishes = run.has
+	pub.warnings = map[string]*report.Warnings{}
+	if len(documents) > 0 {
+		pub.inputs = run
+	}
+
+	if tracker != nil {
+		// The manifest knows a document by its key, which is how it says
+		// which document a warning of its is about.
+		byKey := run.byKey
+		tracker.SetWarningsFor(func(key string) *report.Warnings {
+			if file, ok := byKey[key]; ok {
+				return pub.warningsFor(file)
+			}
+
+			return nil
+		})
+	}
+
+	if hierarchy != nil {
+		for _, file := range hierarchy.Outside() {
+			pub.warningsFor(file).Add(report.WarningPlacement,
+				"it is outside --parents-from-path-root %q, so its path says nothing about its parents",
+				hierarchy.Root())
+		}
+	}
+	pub.results = results
+	pub.hierarchy = hierarchy
+	pub.noOverwrite = config.Tracking.NoOverwrite
+	// A json or github report on PublishConfig.Output has to stand alone there
+	// to be parsed, so the URLs and the compiled bodies give way to it.
+	pub.reportShares = config.Report.Output == nil && outputFormat != report.FormatURL
+	urlsAreReport := config.Report.Output != nil && outputFormat == report.FormatURL
+	// Read only once a parent is missing.
+	pub.titles = &runTitles{
+		log:    logctx.From(ctx),
+		config: config.PublishConfig, inputs: inputs, run: run, hierarchy: hierarchy,
+		warningsFor: pub.warningsFor,
+	}
+	if tracker != nil && config.Tracking.RenameSimilarity > 0 && config.DocumentScope != "" && len(documents) > 0 {
+		pub.similar = newSimilarRenames(config.Tracking.RenameSimilarity)
 	}
 
 	// Pages that asked for a position among their siblings, collected as they
@@ -509,36 +1264,84 @@ func run(ctx context.Context, config Config) (err error) {
 	// anything alongside the others.
 	var ordered []page.Ordered
 
-	var hasErrors bool
-	for _, file := range files {
+	// The files that failed under --continue-on-error, each with its cause.
+	failed := &FilesFailedError{}
+
+	// fail records that file failed with err, and returns what the run stops
+	// with, or nil when it goes on to the next file.
+	// Both passes share pub's warnings, so its failedPage serves either.
+	fail := func(file string, err error) error {
+		results.AddPage(pub.failedPage(file, err))
+
+		fileErr := &FileError{
+			File: file, Source: report.SourceOf(file, sourcePath), Err: err,
+		}
+		if stepPast(ctx, config.ContinueOnError, file, err) {
+			failed.Errors = append(failed.Errors, fileErr)
+
+			return nil
+		}
+
+		reported = append(reported, fileErr)
+
+		return fileErr
+	}
+
+	// turned holds the documents that have had their turn, in order or ahead
+	// of it.
+	turned := map[string]bool{}
+
+	// publish is one document's turn, returning what the run stops with.
+	var publish func(in input) error
+	publish = func(in input) error {
+		file := in.file
+		turned[file] = true
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		log.Info().Msgf("processing %s", file)
+		logctx.From(ctx).Info().Msgf("processing %s", file)
 
-		target, placement, err := processFile(file, api, config, std, tracker, ancestryTracker, checker, globalProperties, deferrals, results, hierarchy)
+		target, placement, err := pub.processFile(ctx, in)
+
+		// A title that still names the page of a document retitling it is
+		// free once that document has published, so it goes first. One that
+		// has had its turn and still holds the title leaves this one refused.
+		// So does the document the page is recorded for when it keeps the
+		// title: it goes first, and this one is then refused the title.
+		var held *titleHeldError
+		if errors.As(err, &held) && !turned[held.holder.file] {
+			if held.retitled == "" {
+				logctx.From(ctx).Info().Msgf(
+					"page %s, which the title %q finds, is recorded for %s; publishing it first",
+					held.page.ID, held.title, held.holder.file,
+				)
+			} else {
+				logctx.From(ctx).Info().Msgf("%s; publishing it first", held)
+			}
+
+			pub.yielded[file] = true
+			stop := publish(held.holder)
+			delete(pub.yielded, file)
+			if stop != nil {
+				return stop
+			}
+
+			logctx.From(ctx).Info().Msgf("processing %s", file)
+
+			target, placement, err = pub.processFile(ctx, in)
+		}
+
 		if placement != nil {
 			ordered = append(ordered, *placement)
 		}
 		if err != nil {
-			results.AddPage(report.Page{
-				File: file, Status: report.StatusFailed, Reason: err.Error(),
-			})
-
-			if config.ContinueOnError {
-				log.Error().Err(err).Msgf("processing %s", file)
-				hasErrors = true
-				continue
-			}
-
-			reported = append(reported, err)
-
-			return err
+			return fail(file, err)
 		}
 
 		if target != nil {
-			url := api.BaseURL + target.Links.Full
+			url := api.BaseURL() + target.Links.Full
 
 			// What the report says rather than "there is a page here". A page
 			// held back by --no-overwrite is one this run deliberately did not
@@ -552,94 +1355,122 @@ func run(ctx context.Context, config Config) (err error) {
 				// Already said where the decision was made, with the reason.
 
 			case report.StatusUnchanged:
-				log.Info().Msgf("page is already up to date: %s", url)
+				logctx.From(ctx).Info().Msgf("page is already up to date: %s", url)
 
 			default:
-				log.Info().Msgf("page successfully updated: %s", url)
+				logctx.From(ctx).Info().Msgf("page successfully updated: %s", url)
 			}
 
 			// The other formats describe the whole run at the end, where a
-			// page published twice can be reported once. A page left alone is
-			// not one this run put there, so it is not named among the URLs of
-			// the pages it did.
-			if outputFormat == report.FormatURL && status != report.StatusSkipped {
-				if _, err := fmt.Fprintln(config.output(), url); err != nil {
-					return err
+			// page published twice can be reported once, and the URLs give way
+			// to them unless the report has a writer of its own. A page left
+			// alone is not one this run put there, so it is not named among
+			// the URLs of the pages it did.
+			if status != report.StatusSkipped {
+				if !pub.reportShares {
+					if _, err := fmt.Fprintln(config.output(), url); err != nil {
+						return err
+					}
+				}
+
+				// In the url format the URLs are the report.
+				if urlsAreReport {
+					if _, err := fmt.Fprintln(config.reportOutput(), url); err != nil {
+						return fmt.Errorf("unable to write the run report: %w", err)
+					}
 				}
 			}
+		}
+
+		return nil
+	}
+
+	for _, in := range inputs {
+		if turned[in.file] {
+			continue
+		}
+
+		if err := publish(in); err != nil {
+			return err
 		}
 	}
 
 	// Everything exists now, so the documents that were waiting on a page this
 	// run created can be published again with their links resolved.
-	if waiting := deferrals.Files(); len(waiting) > 0 && !hasErrors {
-		log.Info().Msgf(
+	if waiting := deferrals.Files(); len(waiting) > 0 && !failed.any() {
+		logctx.From(ctx).Info().Msgf(
 			"%d document(s) linked to pages created in this run; publishing them again",
 			len(waiting),
 		)
+
+		// Nil deferrals: this is the last look, so a link that still does
+		// not resolve is reported rather than waited on again.
+		lastLook := *pub
+		lastLook.deferrals = nil
 
 		for _, file := range waiting {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 
-			log.Info().Msgf("processing %s again", file)
+			logctx.From(ctx).Info().Msgf("processing %s again", file)
 
-			// Nil deferrals: this is the last look, so a link that still does
-			// not resolve is reported rather than waited on again.
-			if _, _, err := processFile(
-				file, api, config, std, tracker, ancestryTracker, checker, globalProperties, nil, results, hierarchy,
-			); err != nil {
+			if _, _, err := lastLook.processFile(ctx, pub.inputs.named(file)); err != nil {
 				// Over what the first pass recorded: the document published
 				// then, but the page now holds whatever this pass left it with.
-				results.AddPage(report.Page{
-					File: file, Status: report.StatusFailed, Reason: err.Error(),
-				})
-
-				if config.ContinueOnError {
-					log.Error().Err(err).Msgf("processing %s", file)
-					hasErrors = true
-
-					continue
+				if stop := fail(file, err); stop != nil {
+					return stop
 				}
-
-				reported = append(reported, err)
-
-				return err
 			}
 		}
 	}
 
 	// Once everything that was going to be published has been, an ac: link that
 	// still names no page names none.
-	missingPages, err := checker.MissingPages(api)
+	missingLinks, err := pub.checker.MissingLinks(ctx, api)
 	if err != nil {
 		return err
 	}
 
-	for _, item := range missingPages {
-		log.Warn().Msg(item)
+	var missingPages []string
+	for _, link := range missingLinks {
+		missingPages = append(missingPages, link.String())
 	}
 
-	// The manifest is saved before the run's own outcome is decided. Returning
-	// early on hasErrors used to skip it entirely, so a single bad file threw
-	// away the mapping for every page that had published perfectly well --
-	// worst under --continue-on-error, which exists precisely to keep going.
-	// What was recorded actually happened, and is worth keeping either way.
-	if !hasErrors && len(ordered) > 0 {
+	if config.Links.CheckLinksWarnOnly {
+		pub.warnMissingLinks(missingLinks)
+	} else {
+		for _, item := range missingPages {
+			logctx.From(ctx).Warn().Msg(item)
+		}
+	}
+
+	// The manifest is saved before the run's own outcome is decided: a single
+	// bad file must not throw away the mapping for every page that published,
+	// least of all under --continue-on-error, which exists to keep going.
+	if !failed.any() && len(ordered) > 0 {
 		// Not attempted when a file failed: the pages that did not publish are
 		// missing from the sequence, and ordering the rest against each other
 		// would arrange them as though the absent ones were gone for good.
-		if err := page.OrderChildren(api, config.readOnly(), ordered); err != nil {
+		if err := page.OrderChildren(ctx, api, config.Mode.readOnly(), ordered); err != nil {
 			return fmt.Errorf("unable to order pages: %w", err)
 		}
 	}
 
 	if tracker != nil {
-		if err := handleOrphans(tracker, api, config, onOrphan, hasErrors, results); err != nil {
+		if err := handleOrphans(ctx, tracker, api, config, onOrphan, failed.any(), results); err != nil {
 			return err
 		}
-		if saveErr = tracker.Save(); saveErr != nil {
+
+		// Under the same detached context as the save on the way out, and for
+		// the same reason. Under ctx, a run stopped while its last file
+		// published (with --continue-on-error), or a signal arriving during
+		// this save, would have it refused and reported as not saved -- while
+		// the deferred save then writes the manifest after all, leaving the
+		// report and the returned error saying otherwise. Nothing after this
+		// point talks to Confluence but that deferred save, which this makes a
+		// no-op whenever this one succeeds.
+		if saveErr = tracker.Save(context.WithoutCancel(ctx)); saveErr != nil {
 			saveErr = fmt.Errorf("unable to save page manifest: %w", saveErr)
 
 			// Recorded here rather than left to the return: two of the three
@@ -653,155 +1484,448 @@ func run(ctx context.Context, config Config) (err error) {
 	// After the manifest is written: an unresolved link says nothing about
 	// whether the pages that did publish are recorded correctly, and throwing
 	// the mapping away over it would be a far worse outcome than the link.
-	if !config.CheckLinksWarnOnly {
+	if !config.Links.CheckLinksWarnOnly {
 		if err := unresolvedLinks(missingPages); err != nil {
 			return err
 		}
 	}
 
-	if hasErrors {
+	if failed.any() {
 		// The files are the more useful complaint; a failed manifest write is
 		// secondary and must not displace it.
 		if saveErr != nil {
-			log.Error().Err(saveErr).Msg("page manifest was not saved")
+			logctx.From(ctx).Error().Err(saveErr).Msg("page manifest was not saved")
 		}
 
 		// Not a failure of its own: it sums up the ones recorded against
 		// each document that failed.
-		filesFailed := errors.New("one or more files failed to process")
-		reported = append(reported, filesFailed)
+		reported = append(reported, failed)
 
-		return filesFailed
+		return failed
 	}
 
 	return saveErr
 }
 
-// ProcessFile processes a single markdown file and publishes it to Confluence.
-// Returns nil for the page info when compile-only or dry-run mode is active.
-//
-// Callers processing several files should prefer Run, which builds the standard
-// library once instead of once per file.
-func ProcessFile(file string, api *confluence.API, config Config) (*confluence.PageInfo, error) {
-	return ProcessFileContext(context.Background(), file, api, config)
+// FileError is why one file failed to publish. Its message is the cause's,
+// unchanged: the file is in File, and the run's log and report name it beside
+// the message.
+type FileError struct {
+	// File is the path mark read the document from, or a Document's Path.
+	File string
+	// Source is the file the document was made from, as a Document's Source
+	// or ReportConfig.SourcePath names it for the report; empty when it is
+	// its own source, and from a Publisher unless a Document named one.
+	Source string
+	Err    error
 }
 
-// ProcessFileContext is ProcessFile, stoppable.
+func (e *FileError) Error() string { return e.Err.Error() }
+
+func (e *FileError) Unwrap() error { return e.Err }
+
+// FilesFailedError is what Run returns when files failed under
+// ContinueOnError: one FileError for each, in the order the files were
+// processed. errors.Is and errors.As see every file's cause, a timeout of
+// its own included, so ctx.Err() is what says whether the run was cancelled.
+type FilesFailedError struct {
+	Errors []*FileError
+}
+
+func (e *FilesFailedError) Error() string { return "one or more files failed to process" }
+
+func (e *FilesFailedError) Unwrap() []error {
+	errs := make([]error, len(e.Errors))
+	for i, fileErr := range e.Errors {
+		errs[i] = fileErr
+	}
+
+	return errs
+}
+
+func (e *FilesFailedError) any() bool { return len(e.Errors) > 0 }
+
+// onceEach is source asking source about each file only once, or nil when
+// source is.
+func onceEach(source func(file string) string) func(file string) string {
+	if source == nil {
+		return nil
+	}
+
+	named := map[string]string{}
+
+	return func(file string) string {
+		if name, ok := named[file]; ok {
+			return name
+		}
+
+		name := source(file)
+		named[file] = name
+
+		return name
+	}
+}
+
+// stepPast reports whether the run goes on to the next file after file
+// failed with err, which it does only under --continue-on-error, logging the
+// failure it steps past.
 //
-// One file is one page, so there is no boundary inside it to stop at: the
-// context is checked before the work begins and not again. A caller looping
-// over files gets the same effect as RunContext by checking between them.
+// A file that failed because the run was cancelled is not a file failure to
+// step past: the run stops, so that it reports the cancellation.
+func stepPast(ctx context.Context, continueOnError bool, file string, err error) bool {
+	if !continueOnError || ctx.Err() != nil {
+		return false
+	}
+
+	logctx.From(ctx).Error().Err(err).Msgf("processing %s", file)
+
+	return true
+}
+
+// Publisher publishes files one at a time for a library caller, keeping
+// between them the templates and page header, the folders resolved so far,
+// what the link checks learned about external URLs, and the browser and
+// mermaid engine pictures are drawn in, each started by the first picture that
+// needs it. Close shuts those down. A Publisher is not safe for concurrent
+// use.
 //
-// Unlike RunContext this does not shut the shared browser down, since a caller
-// publishing several files would pay to start it again for each. Call Cleanup
-// when the last one is done.
-func ProcessFileContext(ctx context.Context, file string, api *confluence.API, config Config) (*confluence.PageInfo, error) {
+// A Publisher is meant for one batch of files: the folders and link answers it
+// keeps are never forgotten, and may go stale. So may what its
+// confluence.API remembers of the pages it looked up; see confluence.NewAPI.
+// A long-lived program makes a new one of each for each batch rather than
+// holding them open.
+//
+// A space holds one page of a title, so a Publisher refuses a file whose
+// space, type and title another file it published has, as Run does. A file
+// published again, under the same title or a new one, is not refused, and one
+// that fails before reaching a page keeps the title it held before; a file
+// renamed between two publishes is another file to it, and is.
+//
+// A Publisher sees one file at a time, never the run's whole list, so it does
+// none of what Run does across files, and PublishConfig has no setting for any
+// of it: a page's Position is not applied among its siblings, a document
+// linking to a page published after it is not published again once that page
+// exists, no page manifest is kept, and no run report is written. To unwatch
+// the pages it wrote, build the API with confluence.Options.Unwatch, and call
+// its UnwatchWritten after the last file, with a context that is not done yet.
+//
+// With Page.PageID set, every file would publish over the one page, so a
+// Publisher publishes only the first file that reaches the page, as Run
+// refuses more than one. A file that fails before then, one that cannot be
+// read for instance, leaves the page to the next.
+type Publisher struct {
+	run *publishRun
+}
+
+// errNoPublisher is what Publish says once Close has been called, or on a
+// Publisher NewPublisher did not make.
+var errNoPublisher = errors.New("mark: Publisher is closed, or was not made by NewPublisher")
+
+// NewPublisher checks config as Run does and prepares to publish with api.
+// An edit lock leaves the page editable by the user api authenticates as.
+func NewPublisher(ctx context.Context, api *confluence.API, config PublishConfig) (*Publisher, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	return processOneFile(file, api, config)
+	checks, err := config.prepare()
+	if err != nil {
+		return nil, err
+	}
+
+	return newPublisher(ctx, api, config, checks)
 }
 
-func processOneFile(file string, api *confluence.API, config Config) (*confluence.PageInfo, error) {
-	linkChecks, err := config.prepare()
+// newPublisher builds what Run and NewPublisher both publish with, from
+// a config prepare has passed, closing anything it started if that fails.
+func newPublisher(
+	ctx context.Context, api *confluence.API, config PublishConfig, checks page.LinkChecks,
+) (*Publisher, error) {
+	// Here rather than in prepare, which Validate shares, so that a run says
+	// it once.
+	config.Rendering.warnAttachmentRoot(ctx)
+
+	res, err := newResources(ctx, config.Rendering.MermaidEngine)
 	if err != nil {
 		return nil, err
 	}
 
-	std, err := stdlib.New(api)
+	pub, err := newPublishRun(ctx, api, config, res, checks)
 	if err != nil {
-		return nil, fmt.Errorf("unable to retrieve standard library: %w", err)
-	}
-
-	globalProperties, err := page.LoadGlobalProperties(config.GlobalProperties)
-	if err != nil {
+		res.close()
 		return nil, err
 	}
 
-	checker := page.NewLinkChecker(linkChecks)
+	return &Publisher{run: pub}, nil
+}
 
-	target, _, err := processFile(file, api, config, std, nil, nil, checker, globalProperties, nil, nil, nil)
+// Publish publishes file, and checks the ac: links it holds once it has.
+// Returns nil for the page info when compile-only or dry-run mode is active,
+// and a *FileError when the file fails to publish or its links do not resolve.
+// A caller looping over files gets what Run does on cancellation by stopping
+// when errors.Is(err, ctx.Err()).
+func (p *Publisher) Publish(ctx context.Context, file string) (*confluence.PageInfo, error) {
+	if p == nil || p.run == nil {
+		return nil, errNoPublisher
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	target, err := p.publish(ctx, fileInput(file))
 	if err != nil {
-		return target, err
-	}
-
-	missing, err := checker.MissingPages(api)
-	if err != nil {
-		return target, err
-	}
-
-	for _, item := range missing {
-		log.Warn().Msg(item)
-	}
-
-	if !config.CheckLinksWarnOnly {
-		return target, unresolvedLinks(missing)
+		return target, &FileError{File: file, Err: err}
 	}
 
 	return target, nil
 }
 
+// publish is Publish's work on file, its failures not yet tied to the file.
+func (p *Publisher) publish(ctx context.Context, in input) (*confluence.PageInfo, error) {
+	// Each file's ac: links are checked, and reported, on their own.
+	p.run.checker.ForgetPages()
+
+	target, _, err := p.run.processFile(ctx, in)
+	if err != nil {
+		// A run publishes each file once, so only a Publisher, which may be
+		// handed the file again or another of its title, gives the claim up.
+		p.run.releaseClaim()
+		return target, err
+	}
+
+	missing, err := p.run.checker.MissingPages(ctx, p.run.api)
+	if err != nil {
+		return target, err
+	}
+
+	for _, item := range missing {
+		logctx.From(ctx).Warn().Msg(item)
+	}
+
+	if p.run.config.Links.CheckLinksWarnOnly {
+		return target, nil
+	}
+
+	return target, unresolvedLinks(missing)
+}
+
+// Close shuts down the browser and mermaid engine, if a picture started them,
+// and refuses every Publish after it. One still starting is cancelled rather
+// than waited out. Closing twice, closing nil, or closing a Publisher
+// NewPublisher did not make is harmless.
+func (p *Publisher) Close() {
+	if p == nil || p.run == nil {
+		return
+	}
+
+	p.run.res.close()
+	p.run = nil
+}
+
+// newPublishRun builds what every file of a run shares and does not depend on
+// the files: the templates, the global properties and the page header. It also
+// settles which platform api is, before anything is published.
+func newPublishRun(
+	ctx context.Context, api *confluence.API, config PublishConfig, res *resources, checks page.LinkChecks,
+) (*publishRun, error) {
+	// Building the templates cannot reach the network: the "user" template
+	// func is only invoked during rendering, and then under the context of the
+	// file being rendered, which processFile hands to users.
+	users := &runUsers{api: api, ctx: ctx}
+
+	std, err := stdlib.New(ctx, users)
+	if err != nil {
+		return nil, fmt.Errorf("unable to retrieve standard library: %w", err)
+	}
+
+	// Read once and before anything is published: a file that cannot be parsed
+	// should not be discovered halfway through a repository.
+	globalProperties, err := page.LoadGlobalProperties(config.Update.GlobalProperties)
+	if err != nil {
+		return nil, err
+	}
+
+	pageHeader, err := header.Load(ctx, config.Rendering.PageHeader, std, config.Rendering.markdownOptions(res))
+	if err != nil {
+		return nil, err
+	}
+
+	if err := settlePlatform(ctx, api, config.Mode); err != nil {
+		return nil, err
+	}
+
+	return &publishRun{
+		api:              api,
+		config:           config,
+		res:              res,
+		folders:          page.NewFolderCache(),
+		createdParents:   map[string]bool{},
+		users:            users,
+		std:              std,
+		pageHeader:       pageHeader,
+		checker:          page.NewLinkChecker(checks),
+		globalProperties: globalProperties,
+		titleClaims:      map[string]titleHolder{},
+		claimedTitles:    map[string]string{},
+		yielded:          map[string]bool{},
+		previewTitles:    map[string]string{},
+	}, nil
+}
+
+// settlePlatform identifies the Confluence platform once the run's local
+// inputs have been checked and before anything is published, so that one
+// failed request cannot send a Cloud tenant down Server's paths for the rest
+// of the run. A compile-only run never contacts Confluence.
+func settlePlatform(ctx context.Context, api *confluence.API, mode ModeConfig) error {
+	if mode.CompileOnly {
+		return nil
+	}
+
+	_, err := api.Cloud(ctx)
+
+	return err
+}
+
 // readSource reads a document the way everything that looks at its headers
 // has to see it. It returns the source, normalised but otherwise as written,
 // which is what the file's fingerprint is taken from, and the markdown with its
-// ignored regions removed, which is what the headers are read from.
+// ignored regions removed, which is what the headers are read from, with
+// lineOf mapping a line of the markdown to the line of the file, or nil when
+// they are the same.
 //
 // Publishing is not the only reader: --parents-from-path reads a directory's
 // document for its title, and a title read from bytes publishing never sees --
 // a byte-order mark in front of the header, a header inside an ignored region
 // -- is a different title from the one the page is published under.
-func readSource(file string) ([]byte, []byte, error) {
-	source, err := os.ReadFile(file)
+func readSource(file string) (source, markdown []byte, lineOf func(int) int, err error) {
+	// Read as absPath names it, the path the check holds: the OS would apply
+	// a ".." in file after following the symlink in front of it, where the
+	// check takes it away first.
+	source, err = readDocumentFile(absPath(file))
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to read file %q: %w", file, err)
+		return nil, nil, nil, fmt.Errorf("unable to read file %q: %w", file, err)
 	}
 
+	return prepareSource(file, source)
+}
+
+// prepareSource is readSource for source as read from file.
+func prepareSource(file string, source []byte) (_, markdown []byte, lineOf func(int) int, err error) {
 	// A byte-order mark left in front of the first header comment would be
 	// reported as "doesn't contain metadata", which is not where the author
 	// would look.
-	source = metadata.NormalizeSource(source)
+	source = mdsource.Normalize(source)
 
 	// Before the headers are read, so that the line numbers in any complaint
 	// are the ones in the file the author is looking at rather than offsets
 	// into what is left after the header block is taken off. It also means an
 	// ignored region is ignored entirely, headers and all, which is what the
 	// markers say on the tin.
-	markdown, err := metadata.StripIgnoredBlocks(source)
+	markdown, lineOf, err = mdsource.StripIgnoredBlocksLines(source)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to process %q: %w", file, err)
+		return nil, nil, nil, fmt.Errorf("unable to process %q: %w", file, err)
 	}
 
-	return source, markdown, nil
+	return source, markdown, lineOf, nil
 }
 
-func processFile(file string, api *confluence.API, config Config, std *stdlib.Lib, tracker *manifest.Store, ancestryTracker page.AncestryTracker, checker *page.LinkChecker, globalProperties map[string]any, deferrals *page.Deferrals, results *report.Report, hierarchy *page.Hierarchy) (*confluence.PageInfo, *page.Ordered, error) {
-	source, markdown, err := readSource(file)
+// readDocumentFile reads a document, held to the boundary every file it names
+// is held to, and through it, so that a symbolic link swapped in after the
+// check is refused rather than followed out. The root is the working
+// directory for a document named inside it, and otherwise the closest
+// directory holding both, rather than the document's own, because a glob
+// follows directory symlinks: docs/x/a.md under a link docs/x has its
+// directory outside with it.
+func readDocumentFile(abs string) ([]byte, error) {
+	return attachment.Root{}.ReadReference(documentRoot(abs), abs)
+}
+
+// documentRoot is the directory a document is held to. The working directory
+// is tried as it is spelled and as it resolves, since a checkout reached
+// through a symlink can be named either way. A document sharing nothing with
+// it short of the filesystem's root is held to its own directory.
+func documentRoot(abs string) string {
+	cwd, err := os.Getwd()
 	if err != nil {
-		return nil, nil, err
+		return filepath.Dir(abs)
 	}
 
-	// Fingerprint the source as read, before metadata is stripped and links are
-	// substituted. Both of those depend on state outside the file -- what is
-	// already published, what other files resolve to -- and a fingerprint that
-	// moves with the remote would not survive the round trip it exists for.
-	sourceHash := sha1Hash(string(source))
+	root := ""
+	for _, dir := range []string{cwd, fspath.ResolveDeepest(cwd)} {
+		if _, ok := fspath.Within(dir, abs); ok {
+			return dir
+		}
 
-	frontMatterEnabled := slices.Contains(config.Features, "frontmatter")
+		for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+			if _, ok := fspath.Within(dir, abs); ok {
+				if len(dir) > len(root) {
+					root = dir
+				}
 
-	meta, markdown, err := metadata.ExtractMeta(
-		markdown,
-		config.Space,
-		config.TitleFromH1,
-		config.TitleFromFilename,
-		file,
-		config.Parents,
-		// Deferred until the path has had its say about the parents, when it
-		// has one; see below.
-		config.TitleAppendGeneratedHash && hierarchy == nil,
-		config.ContentAppearance,
-		frontMatterEnabled,
-	)
+				break
+			}
+		}
+	}
+
+	if root == "" {
+		return filepath.Dir(abs)
+	}
+
+	return root
+}
+
+// declaredRestrictions is what a document's metadata restricts, for the
+// Confluence client: only the operations it names.
+func declaredRestrictions(r *metadata.Restrictions) []confluence.PageRestriction {
+	var declared []confluence.PageRestriction
+	for operation, subjects := range map[string]*metadata.RestrictionSubjects{
+		confluence.RestrictRead:   r.Read,
+		confluence.RestrictUpdate: r.Update,
+	} {
+		if subjects != nil {
+			declared = append(declared, confluence.PageRestriction{
+				Operation: operation, Users: subjects.Users, Groups: subjects.Groups,
+			})
+		}
+	}
+	return declared
+}
+
+// documentMeta reads a document's metadata and settles the parents and title
+// it publishes under, which with a path hierarchy are partly the path's to say.
+// The run's index of titles reads documents through it too, so that the title
+// a child looks for and the title its parent publishes cannot disagree.
+//
+// What the metadata ignored is added to warnings; nil only logs it.
+func documentMeta(
+	ctx context.Context, config PublishConfig, file string, markdown []byte, hierarchy *page.Hierarchy, warnings *report.Warnings,
+) (*metadata.Meta, []byte, error) {
+	return readDocumentMeta(hierarchy, markdown, metadata.ExtractOptions{
+		Context:                  ctx,
+		Filename:                 file,
+		Warnings:                 warnings,
+		Space:                    config.Page.Space,
+		TitleFromH1:              config.Page.TitleFromH1,
+		TitleFromFilename:        config.Page.TitleFromFilename,
+		Parents:                  config.Page.Parents,
+		TitleAppendGeneratedHash: config.Page.TitleAppendGeneratedHash,
+		ContentAppearance:        config.Page.ContentAppearance,
+		FrontMatter:              config.Rendering.enabled("frontmatter"),
+	})
+}
+
+// readDocumentMeta is documentMeta from options already made, which is how a
+// link reads the document it points at: its options name the linking
+// document's space when the run names none.
+func readDocumentMeta(hierarchy *page.Hierarchy, markdown []byte, opts metadata.ExtractOptions) (*metadata.Meta, []byte, error) {
+	file, hash := opts.Filename, opts.TitleAppendGeneratedHash
+
+	// Deferred until the path has had its say about the parents, when it has
+	// one; see below.
+	opts.TitleAppendGeneratedHash = hash && hierarchy == nil
+
+	meta, markdown, err := metadata.ExtractMeta(markdown, opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to extract metadata from file %q: %w", file, err)
 	}
@@ -828,8 +1952,8 @@ func processFile(file string, api *confluence.API, config Config, std *stdlib.Li
 		// title it publishes, the documents beneath it in the parent they look
 		// for. Hashing only the first left the README childless beside an
 		// empty, unhashed page of the directory's name that took its children.
-		if config.TitleAppendGeneratedHash {
-			derived, title = hashDirectoryTitles(config.Parents, meta.Space, derived, title)
+		if hash {
+			derived, title = page.HashDirectoryTitles(opts.Parents, meta.Space, derived, title)
 		}
 
 		if !meta.DeclaredParents {
@@ -838,667 +1962,1349 @@ func processFile(file string, api *confluence.API, config Config, std *stdlib.Li
 
 		if title != "" {
 			meta.Title = title
-		} else if config.TitleAppendGeneratedHash {
+		} else if hash {
 			// Only now, with the parents final: hashed before they were, two
 			// documents of one title in different directories hashed the same,
 			// and the hash was the very thing meant to tell them apart.
-			metadata.AppendGeneratedHash(meta)
+			metadata.AppendGeneratedHashContext(opts.Context, meta)
 		}
 	}
 
-	if meta != nil {
-		if previous, taken := hierarchy.Claim(meta.Space, meta.Title, file); taken {
-			return nil, nil, fmt.Errorf(
-				"%s already publishes %q in space %q, and a space holds one page of a title: "+
-					"rename one of them, or use --title-append-generated-hash",
-				previous, meta.Title, meta.Space,
-			)
-		}
-	}
+	return meta, markdown, nil
+}
 
-	if config.PageID != "" && meta != nil {
-		log.Warn().Msg(
-			`specified file contains metadata, ` +
-				`but it will be ignored due specified command line URL`,
+// publishRun is what every document of a run shares: the connection, the
+// settings, and the state built once and threaded through each file. A
+// Publisher leaves the run-wide parts nil, and each of them is nil-safe or
+// checked where it is used.
+type publishRun struct {
+	api              *confluence.API
+	config           PublishConfig
+	res              *resources
+	folders          *page.FolderCache
+	users            *runUsers
+	std              *stdlib.Lib
+	pageHeader       *header.Header
+	tracker          *manifest.Store
+	ancestryTracker  page.AncestryTracker
+	checker          *page.LinkChecker
+	globalProperties map[string]any
+	deferrals        *page.Deferrals
+	results          *report.Report
+	hierarchy        *page.Hierarchy
+	titles           *runTitles
+
+	// createdParents holds the ids of the parent pages the run created,
+	// which is what makes a directory's page one of mark's own.
+	createdParents map[string]bool
+
+	// directoryKeys names the manifest key of each directory of the
+	// hierarchy that only documents lie in; one not here is keyed by its
+	// path, as a directory of files is.
+	directoryKeys map[string]string
+
+	// noOverwrite is Tracking.NoOverwrite, which needs tracker.
+	noOverwrite bool
+	// reportShares says a json or github report shares PublishConfig.Output,
+	// so a compile or dry run prints none of the bodies it compiles.
+	reportShares bool
+
+	// pageFile is the file published to Page.PageID, once there is one.
+	pageFile string
+
+	// titleClaims names the document publishing each title, by runTitleKey,
+	// and claimedTitles the title each document holds, by absPath.
+	titleClaims   map[string]titleHolder
+	claimedTitles map[string]string
+
+	// pendingClaim is the title claim of the document in hand until it
+	// reaches its page.
+	pendingClaim *titleClaim
+
+	// yielded holds the documents waiting for the one retitling the page
+	// their title finds, which the run publishes ahead of its turn.
+	yielded map[string]bool
+
+	// previewTitles holds, in a dry run, the title each page a previewed
+	// document retitles carries by then, by page id: what a real run's
+	// update has written by the time the next document looks the title up.
+	previewTitles map[string]string
+
+	// warnings holds each document's warnings for the run's report: a second
+	// pass keeps what only the first found, such as a comment it dropped, and
+	// a document that fails is reported with what was found before it did.
+	// Nil, as a Publisher has it, starts each read afresh.
+	warnings map[string]*report.Warnings
+
+	// publishes says whether a file is one the run publishes, for a link to
+	// one whose page is not there yet. Nil, as a Publisher has it, knows of
+	// none: its caller hands it one file at a time.
+	publishes func(file string) bool
+
+	// inputs indexes the run's files and Documents by name, for links
+	// between them and for the second pass; nil when it has no Documents.
+	inputs *runInputs
+
+	// similar follows documents renamed and edited at once; nil unless
+	// Tracking.RenameSimilarity asks for it and the run has scoped documents.
+	similar *similarRenames
+}
+
+// runUsers is the "user" template func's lookup for a run's templates and
+// page header. They are built once and kept across files, so a lookup is made
+// under the context of the file being published rather than the one the
+// templates were built under.
+type runUsers struct {
+	api *confluence.API
+	ctx context.Context
+}
+
+func (u *runUsers) LookupUser(_ context.Context, name string) (*confluence.User, error) {
+	return u.api.LookupUser(u.ctx, name)
+}
+
+// document is one source file, or one Document, as read for publishing.
+type document struct {
+	// input is where it came from: its name, manifest key and root.
+	input
+	// sourceHash fingerprints the source as read; see readDocument.
+	sourceHash string
+	// meta is nil when publishing straight to a page id.
+	meta     *metadata.Meta
+	markdown []byte
+	resolver *page.LinkResolver
+	// publishes says whether a linked file that is not Markdown is a page
+	// the run publishes; nil says none is.
+	publishes func(name string) bool
+	// restrictions are the document's declared restrictions, resolved to
+	// users and groups; nil when it declares none.
+	restrictions *confluence.ResolvedRestrictions
+	// warnings are what was wrong with the document but did not stop it,
+	// for its line of the report.
+	warnings *report.Warnings
+	// directoryTitles are the titles to record the pages of the
+	// document's directories under, one per directory; see
+	// retitleDirectoryPages.
+	directoryTitles []string
+}
+
+// destination is the page a document publishes to.
+type destination struct {
+	page    *confluence.PageInfo
+	created bool
+	// What this document's headers placed the page under, kept because a
+	// folder parent is not visible anywhere else: it is not a page, so it
+	// never appears among the page's ancestors.
+	parent *confluence.PageInfo
+	// A page whose title changed has to be written even when its content did
+	// not, or --changes-only would leave it under the old title forever.
+	titleChanged bool
+}
+
+// pagePreview is what a dry run found where the page would be.
+type pagePreview struct {
+	// page is nil when the page would be created; it is what --changes-only
+	// compares against.
+	page *confluence.PageInfo
+	// Where a real run would put that page, and whether it failed the
+	// ancestry check: what page.WouldMove needs to tell whether it would be
+	// moved.
+	parent    *confluence.PageInfo
+	misplaced bool
+}
+
+func (r *publishRun) processFile(ctx context.Context, in input) (*confluence.PageInfo, *page.Ordered, error) {
+	file := in.file
+
+	if r.pageFile != "" && r.pageFile != absPath(file) {
+		return nil, nil, fmt.Errorf(
+			"Page.PageID names one page, which %s publishes to: refusing to publish %s over it",
+			r.pageFile, file,
 		)
-		meta = nil
 	}
+
+	r.users.ctx = ctx
+
+	doc, err := r.readDocument(ctx, in)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A run keeps the warnings to its end, and the mapping holds the
+	// document's text; no warning names a line once the document is done.
+	defer doc.warnings.MapLines(nil)
 
 	// Before anything is asked of Confluence: a document that has opted out
 	// should cost nothing, not a page lookup and an attachment upload it will
 	// not use.
-	if !meta.Publish() {
-		log.Info().Msgf("%s is not synchronized; leaving it alone", file)
-		results.AddPage(report.Page{
-			File: file, Status: report.StatusSkipped,
-			Reason: "the document is not synchronized",
-			Space:  spaceOf(meta), Title: titleOf(meta),
-		})
+	if skipped, err := r.leaveUnsynchronized(ctx, doc); skipped || err != nil {
+		return nil, nil, err
+	}
 
-		// Looked up purely to mark the path as seen. A page somebody stopped
-		// synchronising is one they chose to keep, and a run that did not
-		// account for the file would read it as gone: the page is reported as
-		// having no source file and its mapping is dropped, so synchronising it
-		// again later would no longer know which page was already its own.
-		if tracker != nil && meta != nil && meta.Space != "" {
-			if _, _, err := tracker.Lookup(meta.Space, file); err != nil {
-				return nil, nil, fmt.Errorf("unable to look up page mapping for %q: %w", file, err)
+	if err := r.validate(doc); err != nil {
+		return nil, nil, err
+	}
+
+	if err := r.claimTitle(ctx, doc); err != nil {
+		return nil, nil, err
+	}
+
+	doc.resolver, err = r.linkResolver(doc)
+	if err != nil {
+		return nil, nil, err
+	}
+	doc.publishes = r.publishes
+
+	if err := r.resolveRestrictions(ctx, doc); err != nil {
+		return nil, nil, err
+	}
+
+	if r.config.Mode.readOnly() {
+		return nil, nil, r.preview(ctx, doc)
+	}
+
+	// Ahead of resolving, which creates the parents a document declares and
+	// moves its page under them: a page that is left alone is left where it
+	// is as well.
+	if kept, err := r.leaveDriftedInPlace(ctx, doc); kept != nil || err != nil {
+		if kept != nil {
+			// Left alone, the page is still the document's.
+			r.claimPage(doc.file)
+		}
+		return kept, nil, err
+	}
+
+	dest, err := r.resolveDestination(ctx, doc)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// From here on the page may be written to, so a file failing later has
+	// still put something of itself on it.
+	r.claimPage(doc.file)
+
+	// Checked here, before anything is written: there is no point uploading
+	// attachments for a page that is about to be left alone.
+	if skipped, err := r.leaveDrifted(ctx, doc, dest); err != nil {
+		return nil, nil, err
+	} else if skipped {
+		return dest.page, nil, nil
+	}
+
+	restrictionPlan, err := r.tightenRestrictions(ctx, doc, dest)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	html, err := r.compile(ctx, doc, dest.page)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	versionMessage, shouldUpdatePage := r.changeCheck(ctx, doc, dest, html)
+
+	// Only fetch the old body and inline comments when we know the page will
+	// actually be updated. This avoids unnecessary API round-trips for no-op
+	// runs (e.g. when --changes-only determines the content is unchanged).
+	if shouldUpdatePage && r.config.Update.PreserveComments && !dest.created {
+		html, err = r.preserveComments(ctx, doc, dest, html)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if shouldUpdatePage {
+		// The manifest is read ahead of the write, so that recording the
+		// write asks nothing more of Confluence: a run stopped while the
+		// update is on its way could no longer read it.
+		if r.tracker != nil && doc.meta != nil {
+			if _, _, err := r.tracker.Recorded(ctx, doc.meta.Space, doc.key); err != nil {
+				return nil, nil, fmt.Errorf("unable to read page mapping for %q: %w", doc.key, err)
 			}
 		}
 
-		return nil, nil, nil
+		read := dest.page.Version.Number
+		if err := r.writePage(ctx, doc, dest.page, html, versionMessage); err != nil {
+			// An update can fail after its body is in, on what it writes
+			// next. The version that made is mark's own all the same.
+			if dest.page.Version.Number != read {
+				if recordErr := r.recordPublished(ctx, doc, dest.page); recordErr != nil {
+					err = errors.Join(err, recordErr)
+				}
+			}
+
+			return nil, nil, err
+		}
 	}
 
-	if config.PageID == "" && meta == nil {
-		return nil, nil, fmt.Errorf(
+	// Ahead of everything else asked of the page: the body is on it from
+	// here, so the version --no-overwrite compares against is this one
+	// whether or not the rest succeeds.
+	if err := r.recordPublished(ctx, doc, dest.page); err != nil {
+		return nil, nil, err
+	}
+
+	if restrictionPlan != nil {
+		if err := r.api.ApplyFinal(ctx, restrictionPlan); err != nil {
+			return nil, nil, fmt.Errorf("unable to set page restrictions: %w", err)
+		}
+	}
+
+	placement, err := r.applySettings(ctx, doc, dest)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Recorded last, once everything asked of the page has been done, so that
+	// a page whose update, labels or properties failed is not reported as
+	// published.
+	status := report.StatusPublished
+	if !shouldUpdatePage && (restrictionPlan == nil || !restrictionPlan.Changes()) {
+		status = report.StatusUnchanged
+	}
+	target := dest.page
+	r.addPage(doc, report.Page{
+		File: doc.file, Status: status,
+		Space: spaceOf(doc.meta), Title: target.Title,
+		PageID: target.ID, URL: r.api.BaseURL() + target.Links.Full,
+	})
+
+	return target, placement, nil
+}
+
+// claimTitle records that doc publishes its title in its space, and refuses
+// a title another document got to first: the two name one page, and the
+// second would overwrite the first and move it under its own parents. A
+// document that is not synchronized, or publishes to a page id, names none.
+// Titles are compared as Confluence compares them, without regard to case,
+// and a page and a blog post of one title are two pieces of content.
+//
+// A document holds the title it was last published under: one published
+// again under another title leaves the first to whichever document takes it.
+//
+// First is not only a matter of order. With --track-pages, a title whose page
+// is recorded for another document of the run waits for that one, whether it
+// keeps the title or gives it up: the error names it, and the run gives it its
+// turn before this one is asked again.
+func (r *publishRun) claimTitle(ctx context.Context, doc *document) error {
+	meta := doc.meta
+	if meta == nil || meta.Title == "" {
+		return nil
+	}
+
+	key, name := runTitleKey(meta.Space, meta.Type, meta.Title), absPath(doc.file)
+	holder := titleHolder{file: doc.file, hashed: hashedTitle(meta)}
+	if previous, taken := r.titleClaims[key]; taken && absPath(previous.file) != name {
+		return titleTaken(previous.file, meta.Title, meta.Space, r.hashSeparates(previous.hashed, holder.hashed))
+	}
+
+	// A holder waiting on this document cannot go first: the two swapped
+	// titles, and each takes the page its title finds.
+	held, err := r.titleHeld(ctx, doc.file, doc.key, meta)
+	if err != nil {
+		return err
+	}
+	if held != nil && (held.retitled == "" || !r.yielded[held.holder.file]) {
+		return held
+	}
+
+	r.pendingClaim = nil
+	if had, ok := r.claimedTitles[name]; !ok || had != key {
+		r.pendingClaim = &titleClaim{key: key, holder: holder}
+		if ok {
+			r.pendingClaim.gaveUp, r.pendingClaim.held = had, r.titleClaims[had]
+			delete(r.titleClaims, had)
+		}
+	}
+	r.titleClaims[key], r.claimedTitles[name] = holder, key
+
+	return nil
+}
+
+// titleClaim is a title a document claimed and has not yet published under,
+// and the title it gave up for it, with what it held that title as.
+type titleClaim struct {
+	key, gaveUp  string
+	holder, held titleHolder
+}
+
+// titleHolder is the document holding a title, and the title
+// --title-append-generated-hash gives it.
+type titleHolder struct {
+	file, hashed string
+}
+
+// hashedTitle is the title --title-append-generated-hash would give meta,
+// whether or not the run asks for it.
+func hashedTitle(meta *metadata.Meta) string {
+	return metadata.CaseFoldedHashTitle(meta.Parents, meta.Space, meta.Title)
+}
+
+// hashSeparates reports whether --title-append-generated-hash would tell
+// apart two documents of one title, given the titles it gives them: not when
+// it is already on, nor when they share what it hashes.
+func (r *publishRun) hashSeparates(one, other string) bool {
+	return !r.config.Page.TitleAppendGeneratedHash && !strings.EqualFold(one, other)
+}
+
+// releaseClaim undoes the claim of a document that failed before it reached
+// a page: its page, if it has one, still carries the title it gave up, and
+// the title it claimed names nothing of it.
+func (r *publishRun) releaseClaim() {
+	c := r.pendingClaim
+	if c == nil {
+		return
+	}
+	r.pendingClaim = nil
+
+	name := absPath(c.holder.file)
+	delete(r.titleClaims, c.key)
+	if c.gaveUp == "" {
+		delete(r.claimedTitles, name)
+
+		return
+	}
+	r.titleClaims[c.gaveUp], r.claimedTitles[name] = c.held, c.gaveUp
+}
+
+// claimPage records file as the one publishing to Page.PageID, once it has
+// reached the page. A file that failed before then leaves the page to the next
+// one; a dry run claims at the same point a real run does.
+func (r *publishRun) claimPage(file string) {
+	r.pendingClaim = nil
+	if r.config.Page.PageID != "" && r.pageFile == "" {
+		r.pageFile = absPath(file)
+	}
+}
+
+// absPath is file as an absolute path, so that one file is one name however
+// it was spelled; a name that cannot be made absolute is only cleaned.
+func absPath(file string) string {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return filepath.Clean(file)
+	}
+
+	return abs
+}
+
+// readDocument reads a file and settles the metadata it publishes under.
+func (r *publishRun) readDocument(ctx context.Context, in input) (*document, error) {
+	file := in.file
+
+	// Every file the document names is read through its root, so the root
+	// carries the boundary they are held to.
+	in.root = in.root.WithBoundary(r.config.Rendering.AttachmentRoot)
+
+	source, markdown, lineOf, err := in.read()
+	if err != nil {
+		return nil, err
+	}
+
+	// Fingerprint the source as read, before metadata is stripped and links are
+	// substituted. Both of those depend on state outside the file -- what is
+	// already published, what other files resolve to -- and a fingerprint that
+	// moves with the remote would not survive the round trip it exists for.
+	sourceHash := fingerprint.SHA1(string(source))
+
+	warnings := r.warningsFor(file)
+	warnings.Reread()
+	warnings.MapLines(lineOf)
+
+	read := markdown
+
+	meta, markdown, err := documentMeta(ctx, r.config, file, markdown, r.hierarchy, warnings)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.config.Page.PageID != "" && meta != nil {
+		warnings.Add(report.WarningMetadataIgnored,
+			"the document's metadata is ignored: the page to publish to is named by id")
+		meta = nil
+	}
+
+	// From here on a warning about a line counts in the text that is
+	// compiled, which is the text read without its headers. processFile
+	// drops the mapping once the document is done.
+	bodyLineOf := mdsource.LinesOf(markdown, read)
+
+	warnings.MapLines(func(line int) int {
+		if line = bodyLineOf(line); line > 0 && lineOf != nil {
+			return lineOf(line)
+		}
+
+		return line
+	})
+
+	return &document{
+		input: in, sourceHash: sourceHash, meta: meta, markdown: markdown, warnings: warnings,
+	}, nil
+}
+
+// addPage reports what became of doc, with its warnings both as the messages
+// Page.Warnings holds and in full.
+func (r *publishRun) addPage(doc *document, page report.Page) {
+	r.results.AddPage(withWarnings(page, doc.warnings))
+}
+
+// warnMissingLinks adds each ac: link that still names no page, now that the
+// run has published everything it will, to the warnings of every document
+// holding it, and puts those into the documents' lines of the report.
+func (r *publishRun) warnMissingLinks(links []page.MissingLink) {
+	for _, link := range links {
+		for _, source := range link.Sources {
+			warnings, known := r.warnings[source]
+			if !known {
+				// Not a document this run read; logged against it all the same.
+				report.NewWarnings(source).Add(report.WarningUnresolvedLink, "%s", link.Message())
+
+				continue
+			}
+
+			warnings.Add(report.WarningUnresolvedLink, "%s", link.Message())
+		}
+	}
+}
+
+// warningsFor is the collector of file's warnings: the run's own when it keeps
+// one, which a Publisher does not, or else a new one.
+func (r *publishRun) warningsFor(file string) *report.Warnings {
+	if warnings, ok := r.warnings[file]; ok {
+		return warnings
+	}
+
+	warnings := report.NewWarnings(file)
+	if r.warnings != nil {
+		r.warnings[file] = warnings
+	}
+
+	return warnings
+}
+
+// flushWarnings puts each document's warnings as they stand into its line of
+// the report. Some are found after that line is written -- an ac: link checked
+// at the end, a page that could not be ordered -- so the report is brought up
+// to date once, on the way out, however the run ends.
+func (r *publishRun) flushWarnings() {
+	for file, warnings := range r.warnings {
+		r.results.SetWarnings(file, warnings.List())
+	}
+}
+
+// failedPage is the report of a file that failed with err, with what was
+// found wrong with it before it did.
+func (r *publishRun) failedPage(file string, err error) report.Page {
+	return withWarnings(report.Page{
+		File: file, Status: report.StatusFailed, Reason: err.Error(),
+	}, r.warnings[file])
+}
+
+// withWarnings is page with warnings both as the messages Page.Warnings
+// holds and in full.
+func withWarnings(page report.Page, warnings *report.Warnings) report.Page {
+	page.WarningDetails = warnings.List()
+	for _, warning := range page.WarningDetails {
+		page.Warnings = append(page.Warnings, warning.Message)
+	}
+
+	return page
+}
+
+// leaveUnsynchronized reports, and returns true for, a document that has
+// opted out of being published.
+func (r *publishRun) leaveUnsynchronized(ctx context.Context, doc *document) (bool, error) {
+	meta, file := doc.meta, doc.file
+	if meta.Publish() {
+		return false, nil
+	}
+
+	logctx.From(ctx).Info().Msgf("%s is not synchronized; leaving it alone", file)
+	r.addPage(doc, report.Page{
+		File: file, Status: report.StatusSkipped,
+		Reason: report.ReasonNotSynchronized,
+		Space:  spaceOf(meta), Title: titleOf(meta),
+	})
+
+	// Looked up purely to mark the path as seen. A page somebody stopped
+	// synchronising is one they chose to keep, and a run that did not
+	// account for the file would read it as gone: the page is reported as
+	// having no source file and its mapping is dropped, so synchronising it
+	// again later would no longer know which page was already its own.
+	if r.tracker != nil && meta != nil && meta.Space != "" {
+		if _, _, err := r.tracker.Lookup(ctx, meta.Space, doc.key); err != nil {
+			return true, fmt.Errorf("unable to look up page mapping for %q: %w", file, err)
+		}
+	}
+
+	return true, nil
+}
+
+// validate refuses a document that names no page to publish to.
+func (r *publishRun) validate(doc *document) error {
+	meta := doc.meta
+
+	if r.config.Page.PageID == "" && meta == nil {
+		return fmt.Errorf(
 			"specified file doesn't contain metadata and URL is not specified " +
 				"via command line or names no page: neither a pageId parameter nor a " +
 				"/spaces/KEY/pages/ID path",
 		)
 	}
 
-	if meta != nil {
-		if meta.Space == "" {
-			return nil, nil, fmt.Errorf(
-				"space is not set ('Space' header is not set and '--space' option is not set)",
-			)
-		}
-		if meta.Title == "" {
-			return nil, nil, fmt.Errorf(
-				"page title is not set: use the 'Title' header, " +
-					"or the --title-from-h1 / --title-from-filename flags",
-			)
-		}
+	if meta == nil {
+		return nil
 	}
 
-	// Links are rewritten while the document is being rendered, by walking the
-	// parsed tree. Doing it here, over the text, meant a fenced block showing
-	// Markdown syntax had its example links turned into Confluence URLs.
+	if meta.Space == "" {
+		return fmt.Errorf(
+			"space is not set ('Space' header is not set and '--space' option is not set)",
+		)
+	}
+	if meta.Title == "" {
+		return fmt.Errorf(
+			"page title is not set: use the 'Title' header, " +
+				"or the --title-from-h1 / --title-from-filename flags",
+		)
+	}
+
+	return checkTitleLengths(meta, r.config.Page.FolderTitleAppendGeneratedHash)
+}
+
+// linkResolver builds the resolver the document's links are rewritten
+// through while it is rendered, by walking the parsed tree, so that a fenced
+// block showing Markdown syntax keeps its example links as written.
+func (r *publishRun) linkResolver(doc *document) (*page.LinkResolver, error) {
+	config, file := r.config, doc.file
+
+	sourceDir, err := config.Links.checkStaged(file)
+	if err != nil {
+		return nil, err
+	}
+
 	// A fragment's links are written from where the fragment lives, so the
 	// directory of everything this document includes is worth looking in too.
 	// One level: a fragment that itself includes another is not followed here.
-	searchDirs := includeSearchDirs(filepath.Dir(file), config.IncludePath, markdown)
+	base := filepath.Dir(file)
+	root := doc.root.WithIncludePath(config.Rendering.IncludePath)
+	searchDirs := includeSearchDirs(base, root, doc.markdown)
+
+	// A staged document's or fragment's links were written beside its source.
+	// Looked for there only after every staged place, so that setting the
+	// roots cannot change what a link that already resolved names.
+	var sourceDirs []string
+	if sourceDir != "" {
+		sourceDirs = append(sourceDirs, sourceDir)
+	}
+	for _, dir := range searchDirs {
+		if mapped, ok := config.Links.sourceDir(dir); ok {
+			sourceDirs = append(sourceDirs, mapped)
+		}
+	}
+	var checkOnlyDirs []string
+	if config.Links.SourceRootCheckOnly {
+		checkOnlyDirs = sourceDirs
+	} else {
+		searchDirs = append(searchDirs, sourceDirs...)
+	}
 
 	resolver := page.NewLinkResolver(
-		api,
-		meta,
-		filepath.Dir(file),
-		config.Space,
-		config.TitleFromH1,
-		config.TitleFromFilename,
-		config.Parents,
-		config.TitleAppendGeneratedHash,
-		frontMatterEnabled,
-		checker,
+		r.api,
+		doc.meta,
+		base,
+		metadata.ExtractOptions{
+			Space:                    config.Page.Space,
+			TitleFromH1:              config.Page.TitleFromH1,
+			TitleFromFilename:        config.Page.TitleFromFilename,
+			Parents:                  config.Page.Parents,
+			TitleAppendGeneratedHash: config.Page.TitleAppendGeneratedHash,
+			FrontMatter:              config.Rendering.enabled("frontmatter"),
+		},
+		r.checker,
 		searchDirs,
 	)
+	resolver.CheckOnlyDirs = checkOnlyDirs
+	resolver.Offline = config.Mode.Offline
 	resolver.SourceFile = file
-	resolver.Deferrals = deferrals
-
-	resolveLink := resolver.Resolve
-
-	// What a dry run found where the page would be, for --changes-only to compare
-	// against. Nil means the page would be created.
-	var previewed *confluence.PageInfo
-	// Where a real run would put that page, and whether it failed the ancestry
-	// check: what page.WouldMove needs to tell whether it would be moved.
-	var previewParent *confluence.PageInfo
-	var previewMisplaced bool
-
-	if config.DryRun {
-		if meta != nil {
-			// As a real run does before resolving, or a parent renamed in
-			// Confluence is looked for under its old title and the page is
-			// reported moved on every preview while the real run leaves it be.
-			// It only reads, and a dry run's manifest store saves nothing.
-			if err := refreshStaleParents(tracker, api, meta); err != nil {
-				return nil, nil, err
-			}
-
-			if parent, pg, misplaced, err := page.PreviewPage(api, meta, ancestryTracker); err != nil {
-				return nil, nil, fmt.Errorf("unable to resolve page location: %w", err)
-			} else if pg == nil {
-				// The title found nothing, which is where a real run consults
-				// the manifest. Saying so is the whole point of a dry run:
-				// otherwise it reports a new page for every rename and retitle
-				// the run would actually have handled in place.
-				previewed, err = previewTrackedResolution(tracker, api, meta, file, sourceHash)
-				if err != nil {
-					return nil, nil, err
-				}
-				// Not found by title, so ResolvePage's own move does not apply.
-				previewParent = parent
-			} else {
-				previewed = pg
-				previewParent, previewMisplaced = parent, misplaced
-
-				if tracker != nil {
-					// Found by title. A real run records the path once it has
-					// published, and that is what keeps the path from being read
-					// as an orphan. A dry run returns before then, so it records
-					// here; its store never saves.
-					if err := tracker.Record(meta.Space, file, pg.ID, meta.Title, sourceHash); err != nil {
-						return nil, nil, fmt.Errorf("unable to record page mapping for %q: %w", file, err)
-					}
-				}
-			}
-		} else if config.PageID != "" {
-			pg, err := api.GetPageByID(config.PageID)
-			if err != nil {
-				return nil, nil, fmt.Errorf("unable to resolve page by ID: %w", err)
-			}
-			previewed = pg
+	resolver.Deferrals = r.deferrals
+	resolver.Files = r.linkFiles(root)
+	resolver.Publishes = r.publishes
+	resolver.Warnings = doc.warnings
+	resolver.ReadMeta = func(markdown []byte, opts metadata.ExtractOptions) (*metadata.Meta, []byte, error) {
+		// The hierarchy places only the run's own files. Another is published
+		// by a run that lays out its own, so its headers are all it says here.
+		// One of the run's is known by the name the run gives it, however
+		// the link found it: an include-path directory is absolute for a
+		// document in an fs.FS.
+		opts.Filename = r.inputs.named(opts.Filename).file
+		hierarchy := r.hierarchy
+		if !hierarchy.Has(opts.Filename) {
+			hierarchy = nil
 		}
+
+		return readDocumentMeta(hierarchy, markdown, opts)
 	}
 
-	if config.CompileOnly || config.DryRun {
-		if config.DropH1 {
-			log.Info().Msg("the leading H1 heading will be excluded from the Confluence output")
-		}
+	return resolver, nil
+}
 
-		imageAlign, err := getImageAlign(config.ImageAlign, meta)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to determine image-align: %w", err)
-		}
+// linksUnder is resolver's Resolve under ctx. The renderer asks for links
+// without a context of its own, so they are resolved under the file's.
+func linksUnder(ctx context.Context, resolver *page.LinkResolver) func(target, text string) (string, error) {
+	return func(target, text string) (string, error) {
+		return resolver.Resolve(ctx, target, text)
+	}
+}
 
-		cfg := types.MarkConfig{
-			MermaidScale:     config.MermaidScale,
-			MermaidOutput:    config.MermaidOutput,
-			MermaidBundle:    config.MermaidBundle,
-			D2Output:         config.D2Output,
-			D2Scale:          config.D2Scale,
-			D2BundleRemote:   config.D2BundleRemote,
-			MathFormat:       config.MathFormat,
-			MathScale:        config.MathScale,
-			DropFirstH1:      config.DropH1,
-			StripNewlines:    config.StripLinebreaks,
-			Features:         config.Features,
-			ImageAlign:       imageAlign,
-			AttachReferenced: config.AttachReferenced,
-			IncludePath:      config.IncludePath,
-			ResolveLink:      resolveLink,
-		}
-
-		// Only a dry run asked to tell changed pages from unchanged ones.
-		compare := config.DryRun && !config.CompileOnly && config.ChangesOnly
-
-		status, reason := "", ""
-		if compare && config.NoOverwrite && previewed != nil && tracker != nil && meta != nil {
-			// Ahead of compiling, as on a real run: a page edited in Confluence
-			// is left alone whatever the source says, and whatever it would fail on.
-			drift, err := hasDrifted(api, tracker, meta.Space, file, previewed)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			if drift != "" {
-				status, reason = report.StatusSkipped, drift
-				log.Warn().Msgf("%s: page %q would be left alone: %s", file, previewed.Title, reason)
-			}
-		}
-
-		// A page the drift check above leaves alone is not compiled at all.
-		var html string
-		if status == "" {
-			var attachments *attachmentPreview
-			if compare {
-				var err error
-				attachments, err = previewAttachmentLinks(api, previewed, filepath.Dir(file), meta)
-				if err != nil {
-					return nil, nil, err
-				}
-				if attachments != nil {
-					cfg.ResolveAttachment = attachments.links.Resolve
-				}
-			}
-
-			var inline []attachment.Attachment
-			html, inline, err = markmd.CompileMarkdown(markdown, std, file, cfg)
-			if err != nil {
-				return nil, nil, fmt.Errorf("unable to compile markdown: %w", err)
-			}
-
-			if compare {
-				var relinked bool
-				html, relinked = attachments.settle(html)
-
-				var others []string
-				uploads, err := attachments.uploads(inline)
-				if err != nil {
-					return nil, nil, err
-				}
-				if uploads {
-					others = append(others, "an attachment would be uploaded")
-				}
-
-				if previewed != nil && meta != nil {
-					if page.WouldMove(api, previewed, previewParent, meta.Parents, previewMisplaced) {
-						others = append(others, "it would be moved under the parent its headers declare")
-					}
-
-					add, del, err := labelChanges(api, previewed, meta.Labels, config.AppendLabels)
-					if err != nil {
-						return nil, nil, err
-					}
-					if len(add) > 0 || len(del) > 0 {
-						others = append(others, "its labels would change")
-					}
-				}
-
-				status, reason, err = previewChange(html, previewed, relinked, others, file, config, meta, std)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-		}
-
-		printHTML := status != report.StatusUnchanged && status != report.StatusSkipped
-		if compare {
-			// A json or github report goes to the same stream, for a CI step to
-			// parse; HTML written ahead of it would make it unparseable.
-			format, err := report.ParseFormat(config.OutputFormat)
-			if err != nil {
-				return nil, nil, err
-			}
-			printHTML = printHTML && format == report.FormatURL
-		}
-
-		if printHTML {
-			if _, err := fmt.Fprintln(config.output(), html); err != nil {
-				return nil, nil, err
-			}
-		}
-
-		// Checked here as well as before an upload. Validating documents in CI
-		// without Confluence credentials is the whole of what --compile-only is
-		// for, and a body that Confluence would reject outright passed that
-		// check silently -- so the failure was found at publish time by the
-		// person who could least act on it.
-		//
-		// The layout wrap and the comment merge are missing from this output,
-		// and neither introduces the errors this catches.
-		if status != report.StatusSkipped {
-			if err := markmd.CheckWellFormed(html); err != nil {
-				return nil, nil, err
-			}
-		}
-
-		// Said here too, and for the same reason the check above is. The links
-		// were resolved while the document was walked either way; this branch
-		// simply returned without ever reading what that found, so a run told
-		// to check them reported nothing and exited 0 -- on precisely the
-		// credential-free invocation --compile-only exists for, and the one a
-		// pull request gate is most likely to use.
-		if err := reportBrokenLinks(resolver.Broken(), file, config.CheckLinksWarnOnly); err != nil {
-			return nil, nil, err
-		}
-
-		if status != "" {
-			var target confluence.PageInfo
-			var url string
-			if previewed != nil {
-				target = *previewed
-				// Built as a real run builds it, so CI can link the page.
-				url = api.BaseURL + target.Links.Full
-			}
-			title := target.Title
-			if meta != nil {
-				title = meta.Title
-			}
-			results.AddPage(report.Page{
-				File: file, Status: status, Reason: reason,
-				Space: spaceOf(meta), Title: title,
-				PageID: target.ID, URL: url,
-				Warnings: resolver.Broken(),
-			})
-		}
-
-		return nil, nil, nil
+// resolveRestrictions resolves the document's declared restrictions before
+// anything is written, and on a dry run too, so that a user that resolves to
+// nobody, or to more than one person, fails here rather than after a real run
+// has created an empty, unrestricted page.
+func (r *publishRun) resolveRestrictions(ctx context.Context, doc *document) error {
+	if doc.meta == nil || doc.meta.Restrictions == nil || r.config.Mode.CompileOnly {
+		return nil
 	}
 
-	var target *confluence.PageInfo
-	var pageCreated bool
+	resolved, err := r.api.ResolveRestrictions(ctx, declaredRestrictions(doc.meta.Restrictions))
+	if err != nil {
+		return fmt.Errorf("unable to resolve the restrictions of %q: %w", doc.file, err)
+	}
+	doc.restrictions = resolved
 
-	// What this document's headers placed the page under, kept beyond the
-	// resolution block because a folder parent is not visible anywhere else: it
-	// is not a page, so it never appears among the page's ancestors.
-	var resolvedParent *confluence.PageInfo
-	// A page whose title changed has to be written even when its content did
-	// not, or --changes-only would leave it under the old title forever.
-	var titleChanged bool
+	return nil
+}
 
-	if meta != nil {
-		// Parents are named by title, so a parent that has itself been renamed
-		// leaves this document pointing at a name nothing carries any more.
-		// Do this before resolution, so ancestry is walked against titles that
-		// exist rather than creating an empty page under the old one.
-		if err := refreshStaleParents(tracker, api, meta); err != nil {
-			return nil, nil, err
+// ancestryOptions are the run's settings for resolving doc's page's
+// ancestry. DryRun stays unset: PreviewPage is a dry run whatever it is given.
+func (r *publishRun) ancestryOptions(doc *document) page.AncestryOptions {
+	return page.AncestryOptions{
+		FolderCache: r.folders,
+		Parents:     r.ancestryTracker,
+		Folders:     r.ancestryTracker,
+		Created:     func(created *confluence.PageInfo) { r.createdParents[created.ID] = true },
+		Warnings:    doc.warnings,
+
+		FolderTitleAppendGeneratedHash: r.config.Page.FolderTitleAppendGeneratedHash,
+	}
+}
+
+// previewLocation finds, without changing anything, the page a dry run's
+// document would publish to.
+func (r *publishRun) previewLocation(ctx context.Context, doc *document) (pagePreview, error) {
+	var found pagePreview
+	meta, file := doc.meta, doc.file
+
+	if meta == nil {
+		if r.config.Page.PageID != "" {
+			pg, err := r.api.GetPageByID(ctx, r.config.Page.PageID)
+			if err != nil {
+				return found, fmt.Errorf("unable to resolve page by ID: %w", err)
+			}
+			found.page = pg
 		}
 
-		parent, pg, err := page.ResolvePage(false, api, meta, ancestryTracker)
+		return found, nil
+	}
+
+	// As a real run does before resolving, or a parent renamed in
+	// Confluence is looked for under its old title and the page is
+	// reported moved on every preview while the real run leaves it be.
+	// It only reads, and a dry run's manifest store saves nothing.
+	if err := r.resolveParents(ctx, doc); err != nil {
+		return found, err
+	}
+
+	parent, pg, misplaced, err := page.PreviewPage(ctx, r.api, meta, r.ancestryOptions(doc))
+	if err != nil {
+		return found, fmt.Errorf("unable to resolve page location: %w", err)
+	}
+
+	// A page a previewed document has retitled no longer carries the title.
+	pg = r.carrying(pg, meta.Title)
+
+	if pg == nil {
+		// The title found nothing, which is where a real run consults
+		// the manifest. Saying so is the whole point of a dry run:
+		// otherwise it reports a new page for every rename and retitle
+		// the run would actually have handled in place.
+		found.page, err = r.previewTrackedResolution(ctx, doc)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error resolving page %q: %w", meta.Title, err)
+			return found, err
 		}
-		resolvedParent = parent
-
-		// The title lookup found nothing, which is how both "this page is new"
-		// and "this page was renamed" look. Ask the manifest which of the two
-		// this is before creating a second page beside the first.
-		if pg == nil {
-			pg, err = resolveTrackedPage(tracker, api, meta, file)
-			if err != nil {
-				return nil, nil, err
-			}
-			if pg == nil {
-				// Not published under this path before. It may have been
-				// published under another: a renamed file is a new key holding
-				// an old document.
-				pg, err = resolveRenamedFile(tracker, api, meta, file, sourceHash)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-			if pg != nil && pg.Title != meta.Title {
-				pg.Title = meta.Title
-				titleChanged = true
-			}
-		}
-
-		if pg == nil {
-			if parent != nil && parent.Type == "folder-parent" {
-				pg, err = api.CreatePageWithFolderParent(meta.Space, meta.Type, parent.ID, meta.Title, ``)
-			} else {
-				pg, err = api.CreatePage(meta.Space, meta.Type, parent, meta.Title, ``)
-			}
-			if err != nil {
-				return nil, nil, fmt.Errorf("can't create %s %q: %w", meta.Type, meta.Title, err)
-			}
-			pageCreated = true
-		} else if parent != nil && parent.Type == "folder-parent" {
-			if err := page.EnsurePageUnderFolderParent(api, pg, parent.ID); err != nil {
-				return nil, nil, fmt.Errorf("error relocating page %q: %w", meta.Title, err)
-			}
-		} else if parent != nil && !page.UnderDeclaredParents(pg, meta.Parents) {
-			// A page resolved through the manifest rather than by title never
-			// passed the ancestry check, because that check starts from a title
-			// lookup that just missed. So an edit changing the title and the
-			// parent together would retitle the page and leave it where it was.
-			if err := page.EnsurePageUnderParent(api, pg, parent.ID); err != nil {
-				return nil, nil, fmt.Errorf("error relocating page %q: %w", meta.Title, err)
-			}
-		}
-
-		// Relocating refreshes the page from Confluence, which still carries the
-		// old title -- the retitle above is staged and not published until the
-		// update below. Without this it is overwritten by the move and the page
-		// keeps its old name, silently and only when both changed at once.
-		if titleChanged && pg != nil {
-			pg.Title = meta.Title
-		}
-
-		target = pg
+		// Not found by title, so ResolvePage's own move does not apply.
+		found.parent = parent
 	} else {
-		pg, err := api.GetPageByID(config.PageID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to retrieve page by id: %w", err)
-		}
-		if pg == nil {
-			return nil, nil, fmt.Errorf("page with id %q not found", config.PageID)
-		}
-		target = pg
+		found.page = pg
+		found.parent, found.misplaced = parent, misplaced
 	}
 
-	if target != nil && target.Type == "" {
-		if meta != nil && meta.Type != "" {
-			target.Type = meta.Type
-		} else {
-			target.Type = "page"
+	if r.tracker != nil && found.page != nil {
+		// A real run records the path once it has published, and that is
+		// what keeps the path from being read as an orphan, and what hands
+		// a renamed file's old entry, --no-overwrite baseline included, to
+		// the new path. A dry run returns before then, so it records here;
+		// its store never saves.
+		if err := r.tracker.Record(ctx, meta.Space, doc.key, found.page.ID, meta.Title, doc.sourceHash); err != nil {
+			return found, fmt.Errorf("unable to record page mapping for %q: %w", file, err)
 		}
 	}
 
-	// Checked here, before anything is written: attachments are uploaded a few
-	// lines below, and there is no point sending them for a page that is about
-	// to be left alone.
-	if config.NoOverwrite && !pageCreated && tracker != nil && meta != nil && target != nil {
-		drift, err := hasDrifted(api, tracker, meta.Space, file, target)
+	return found, nil
+}
+
+// notePublishes counts the pages a real run would have created for meta by
+// the time ac: links are looked up -- its own and every parent, which a real
+// run creates before it compiles the document, so whether or not the document
+// then fails -- as found. A run that previews never creates them, and an ac:
+// link to one is not missing.
+func (r *publishRun) notePublishes(meta *metadata.Meta) {
+	if meta == nil {
+		return
+	}
+
+	for _, parent := range meta.Parents {
+		r.checker.NotePublishes(meta.Space, parent)
+	}
+
+	if meta.Type == string(confluence.ContentPage) {
+		r.checker.NotePublishes(meta.Space, meta.Title)
+	}
+}
+
+// preview is the whole of a compile-only or dry run for one document: it
+// compiles the page, checks it as a real run would, and prints it or, under
+// --changes-only, says whether the page would change. Either way the document
+// is recorded in the report, with its warnings.
+func (r *publishRun) preview(ctx context.Context, doc *document) error {
+	config, meta, file := r.config, doc.meta, doc.file
+
+	var found pagePreview
+	if config.Mode.DryRun {
+		var err error
+		found, err = r.previewLocation(ctx, doc)
 		if err != nil {
-			return nil, nil, err
+			return err
+		}
+	}
+	previewed := found.page
+	r.claimPage(file)
+	r.notePublishes(meta)
+
+	cfg, err := config.Rendering.documentConfig(ctx, r.res, doc)
+	if err != nil {
+		return err
+	}
+
+	// A dry run says what a real run would do; a compile, given --dry-run or
+	// not, only how far the document got. Only a dry run asked to tell
+	// changed pages from unchanged ones compares.
+	dryRun := config.Mode.DryRun && !config.Mode.CompileOnly
+	compare := dryRun && config.Update.ChangesOnly
+	uncompared := report.StatusCompiled
+	if dryRun {
+		uncompared = report.StatusWouldPublish
+	}
+
+	var status report.Status
+	var reason string
+	if dryRun && r.noOverwrite && previewed != nil && r.tracker != nil && meta != nil {
+		// Ahead of compiling, as on a real run: a page edited in Confluence
+		// is left alone whatever the source says, and whatever it would fail on.
+		drift, err := hasDrifted(ctx, r.api, r.tracker, meta.Space, file, previewed)
+		if err != nil {
+			return err
 		}
 
 		if drift != "" {
-			log.Warn().Msgf("page %q was %s; leaving it alone", target.Title, drift)
-
-			results.AddPage(report.Page{
-				File: file, Status: report.StatusSkipped,
-				Reason: drift,
-				Space:  spaceOf(meta), Title: target.Title,
-				PageID: target.ID, URL: api.BaseURL + target.Links.Full,
-			})
-
-			// Recorded, so the page still counts as seen and is not mistaken
-			// for an orphan and deleted. The version is deliberately not
-			// updated: until somebody resolves the difference, every run should
-			// say so again.
-			if err := tracker.Record(meta.Space, file, target.ID, target.Title, sourceHash); err != nil {
-				return nil, nil, fmt.Errorf("unable to record page mapping for %q: %w", file, err)
-			}
-
-			return target, nil, nil
+			status, reason = report.StatusSkipped, drift
+			logctx.From(ctx).Warn().Msgf("%s: page %q would be left alone: %s", file, previewed.Title, reason)
 		}
 	}
 
-	// Collect attachments declared via <!-- Attachment: --> directives.
-	var declaredAttachments []string
+	// A page the drift check above leaves alone is not compiled at all.
+	var html string
+	if status == "" {
+		html, status, reason, err = r.previewBody(ctx, doc, found, cfg, compare)
+		if err != nil {
+			return err
+		}
+		if !compare {
+			status = uncompared
+		}
+	}
+
+	// A json or github report going to the same stream is for a CI step to
+	// read, so the HTML gives way to it: ahead of json it would not parse,
+	// and ahead of github a line of it could be a workflow command of the
+	// document's own, such as a forged ::error or a ::stop-commands that
+	// hides the report's annotations.
+	if status != report.StatusUnchanged && status != report.StatusSkipped && !r.reportShares {
+		if _, err := fmt.Fprintln(config.output(), html); err != nil {
+			return err
+		}
+	}
+
+	// Checked here as well as before an upload. Validating documents in CI
+	// without Confluence credentials is the whole of what --compile-only is
+	// for, and a body Confluence would reject outright should fail there,
+	// not at publish time in front of the person who can least act on it.
+	//
+	// The layout wrap and the comment merge are missing from this output,
+	// and neither introduces the errors this catches.
+	if status != report.StatusSkipped {
+		if err := markdown.CheckWellFormed(html); err != nil {
+			return err
+		}
+	}
+
+	// Said here too, and for the same reason the check above is: a run told to
+	// check links should report them on the credential-free invocation
+	// --compile-only exists for, and the one a pull request gate is most
+	// likely to use.
+	if err := reportBrokenLinks(doc.resolver.Broken(), doc.warnings, config.Links.CheckLinksWarnOnly); err != nil {
+		return err
+	}
+
+	var target confluence.PageInfo
+	var url string
+	if previewed != nil {
+		target = *previewed
+		// Built as a real run builds it, so CI can link the page.
+		url = r.api.BaseURL() + target.Links.Full
+	}
+	title := target.Title
 	if meta != nil {
-		declaredAttachments = meta.Attachments
+		title = meta.Title
+	}
+	r.addPage(doc, report.Page{
+		File: file, Status: status, Reason: reason,
+		Space: spaceOf(meta), Title: title,
+		PageID: target.ID, URL: url,
+	})
+
+	// The real run's update retitles the page, freeing its title for a
+	// document that waited on this one.
+	if config.Mode.DryRun && previewed != nil && meta != nil && status != report.StatusSkipped &&
+		!strings.EqualFold(previewed.Title, meta.Title) {
+		r.previewTitles[previewed.ID] = meta.Title
+	}
+
+	return nil
+}
+
+// previewBody compiles a previewed page and, when compare is set, says
+// whether a real run would change it.
+func (r *publishRun) previewBody(
+	ctx context.Context,
+	doc *document, found pagePreview, cfg markdown.Options, compare bool,
+) (html string, status report.Status, reason string, err error) {
+	meta, file, previewed := doc.meta, doc.file, found.page
+
+	// Read once, for the preview and for the clash check below.
+	var declared []attachment.Attachment
+	var attachments *attachmentPreview
+	if compare {
+		declared, err = declaredAttachments(doc.root, file, meta)
+		if err != nil {
+			return "", "", "", err
+		}
+
+		attachments, err = previewAttachmentLinks(ctx, r.api, previewed, declared)
+		if err != nil {
+			return "", "", "", err
+		}
+		if attachments != nil {
+			links := attachments.links
+			cfg.ResolveAttachment = func(target string) string { return links.ResolveContext(ctx, target) }
+		}
+	}
+
+	html, inline, err := markdown.CompileMarkdown(ctx, doc.markdown, r.std, file, cfg)
+	if err != nil {
+		return "", "", "", fmt.Errorf("unable to compile markdown: %w", err)
+	}
+
+	var previewedTitle string
+	if previewed != nil {
+		previewedTitle = previewed.Title
+	}
+
+	headerHTML, headerAttachments, err := renderHeader(ctx, r.pageHeader, file, meta, previewedTitle, r.config.Page.Space, cfg)
+	if err != nil {
+		return "", "", "", err
+	}
+	html = headerHTML + html
+
+	// The clash a real run refuses, so that this one does not report
+	// success for a page that run will fail on. Declared files are read
+	// only when there is something to clash with them.
+	if len(headerAttachments) > 0 || len(inline) > 0 {
+		if !compare {
+			declared, err = declaredAttachments(doc.root, file, meta)
+			if err != nil {
+				return "", "", "", err
+			}
+		}
+
+		if _, err := withHeaderAttachments(file, declared, inline, headerAttachments); err != nil {
+			return "", "", "", err
+		}
+	}
+
+	if !compare {
+		return html, "", "", nil
+	}
+
+	var relinked bool
+	html, relinked = attachments.settle(html)
+
+	var others []string
+	uploads, err := attachments.uploads(inline)
+	if err != nil {
+		return "", "", "", err
+	}
+	if uploads {
+		others = append(others, "an attachment would be uploaded")
+	}
+
+	settings, err := r.previewSettingChanges(ctx, doc, found)
+	if err != nil {
+		return "", "", "", err
+	}
+	others = append(others, settings...)
+
+	status, reason, err = previewChange(ctx, html, previewed, relinked, others, file, r.config, meta, r.std)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	return html, status, reason, nil
+}
+
+// resolveDestination finds or creates the page a document publishes to.
+func (r *publishRun) resolveDestination(ctx context.Context, doc *document) (*destination, error) {
+	var dest *destination
+	if doc.meta != nil {
+		var err error
+		dest, err = r.resolveDocumentPage(ctx, doc)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		pg, err := r.api.GetPageByID(ctx, r.config.Page.PageID)
+		if err != nil {
+			return nil, fmt.Errorf("unable to retrieve page by id: %w", err)
+		}
+		if pg == nil {
+			return nil, fmt.Errorf("page with id %q not found", r.config.Page.PageID)
+		}
+		dest = &destination{page: pg}
+	}
+
+	if target := dest.page; target != nil && target.Type == "" {
+		if doc.meta != nil && doc.meta.Type != "" {
+			target.Type = confluence.ContentType(doc.meta.Type)
+		} else {
+			target.Type = confluence.ContentPage
+		}
+	}
+
+	return dest, nil
+}
+
+// resolveDocumentPage finds the page a document's metadata names, following
+// renames the manifest knows of, and creates or relocates it under the
+// parents the document declares.
+func (r *publishRun) resolveDocumentPage(ctx context.Context, doc *document) (*destination, error) {
+	api, meta := r.api, doc.meta
+	dest := &destination{}
+
+	// Parents are named by title, so a parent that has itself been renamed
+	// leaves this document pointing at a name nothing carries any more.
+	// Do this before resolution, so ancestry is walked against titles that
+	// exist rather than creating an empty page under the old one.
+	if err := r.resolveParents(ctx, doc); err != nil {
+		return nil, err
+	}
+
+	parent, pg, err := page.ResolvePage(ctx, api, meta, r.ancestryOptions(doc))
+	if err != nil {
+		return nil, fmt.Errorf("error resolving page %q: %w", meta.Title, err)
+	}
+	dest.parent = parent
+
+	// The title lookup found nothing, which is how both "this page is new"
+	// and "this page was renamed" look. Ask the manifest which of the two
+	// this is before creating a second page beside the first.
+	if pg == nil {
+		pg, err = resolveTrackedPage(ctx, r.tracker, api, doc)
+		if err != nil {
+			return nil, err
+		}
+		if pg == nil {
+			// Not published under this path before. It may have been
+			// published under another: a renamed file is a new key holding
+			// an old document.
+			pg, err = r.resolveRenamed(ctx, doc)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if pg != nil && pg.Title != meta.Title {
+			pg.Title = meta.Title
+			dest.titleChanged = true
+		}
+	} else if pg.Title != meta.Title && strings.EqualFold(pg.Title, meta.Title) {
+		// The title lookup ignores case, so the page it found may carry
+		// another casing of the title than the document now writes.
+		pg.Title = meta.Title
+		dest.titleChanged = true
+	}
+
+	if pg == nil {
+		if parent != nil && parent.Type == "folder-parent" {
+			pg, err = api.CreatePageWithFolderParent(ctx, meta.Space, confluence.ContentType(meta.Type), parent.ID, meta.Title, ``)
+		} else {
+			pg, err = api.CreatePage(ctx, meta.Space, confluence.ContentType(meta.Type), parent, meta.Title, ``)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("can't create %s %q: %w", meta.Type, meta.Title, err)
+		}
+		dest.created = true
+	} else if parent != nil && parent.Type == "folder-parent" {
+		if err := page.EnsurePageUnderFolderParent(ctx, api, pg, parent.ID); err != nil {
+			return nil, fmt.Errorf("error relocating page %q: %w", meta.Title, err)
+		}
+	} else if parent != nil && (!page.UnderDeclaredParents(pg, meta.Parents) || r.notDirectlyUnder(pg, parent)) {
+		// A page resolved through the manifest rather than by title never
+		// passed the ancestry check, because that check starts from a title
+		// lookup that just missed. So an edit changing the title and the
+		// parent together would retitle the page and leave it where it was.
+		if err := page.EnsurePageUnderParent(ctx, api, pg, parent.ID); err != nil {
+			return nil, fmt.Errorf("error relocating page %q: %w", meta.Title, err)
+		}
+	}
+
+	// Relocating refreshes the page from Confluence, which still carries the
+	// old title -- the retitle above is staged and not published until the
+	// update. Without this it is overwritten by the move and the page keeps
+	// its old name, silently and only when both changed at once.
+	if dest.titleChanged && pg != nil {
+		pg.Title = meta.Title
+	}
+
+	dest.page = pg
+
+	return dest, nil
+}
+
+// notDirectlyUnder reports whether DirectParent asks for pg to be moved
+// directly under parent, a page, because some other page sits between them.
+func (r *publishRun) notDirectlyUnder(pg, parent *confluence.PageInfo) bool {
+	return r.config.Page.DirectParent && parent != nil && parent.Type != "folder-parent" &&
+		page.ImmediateParentID(pg) != parent.ID
+}
+
+// tightenRestrictions applies the interim half of the document's
+// restrictions and returns the plan whose final half is applied once the
+// page is written.
+//
+// Restrictions tighten before attachments and content are written and
+// loosen after, so that new content is never shown to anyone it is to be
+// kept from, and old content stays restricted until it has been replaced.
+// A run that fails in between leaves the page no more open than either.
+func (r *publishRun) tightenRestrictions(ctx context.Context, doc *document, dest *destination) (*confluence.RestrictionPlan, error) {
+	if doc.restrictions == nil {
+		return nil, nil
+	}
+
+	plan, err := r.api.PlanRestrictions(ctx, dest.page, doc.restrictions, r.config.Update.EditLock, dest.created)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.api.ApplyInterim(ctx, plan); err != nil {
+		return nil, fmt.Errorf("unable to set page restrictions: %w", err)
+	}
+
+	return plan, nil
+}
+
+// compile uploads the document's attachments, compiles it, and returns the
+// body to send, wrapped in its layout. The broken links the run was told to
+// warn about rather than fail on go to the document's warnings.
+func (r *publishRun) compile(ctx context.Context, doc *document, target *confluence.PageInfo) (string, error) {
+	api, meta, file := r.api, doc.meta, doc.file
+
+	// Collect attachments declared via <!-- Attachment: --> directives.
+	var declared []string
+	if meta != nil {
+		declared = meta.Attachments
 	}
 
 	localAttachments, err := attachment.ResolveLocalAttachments(
-		vfs.LocalOS,
+		doc.root,
 		filepath.Dir(file),
-		declaredAttachments,
+		declared,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to locate attachments: %w", err)
+		return "", fmt.Errorf("unable to locate attachments: %w", err)
+	}
+
+	cfg, err := r.config.Rendering.documentConfig(ctx, r.res, doc)
+	if err != nil {
+		return "", err
+	}
+
+	// With --page-id the file's metadata is discarded, so the page itself and
+	// --space are what the header can name.
+	var targetTitle string
+	if target != nil {
+		targetTitle = target.Title
+	}
+
+	headerHTML, headerAttachments, err := renderHeader(ctx, r.pageHeader, file, meta, targetTitle, r.config.Page.Space, cfg)
+	if err != nil {
+		return "", err
+	}
+
+	// The header's own files are known now, so a clash with a declared one is
+	// refused before anything is uploaded. One with a file the document only
+	// references can be seen once it is compiled, which needs these uploaded.
+	if _, err := withHeaderAttachments(file, localAttachments, nil, headerAttachments); err != nil {
+		return "", err
 	}
 
 	// The page's remote attachment list is fetched once and threaded through
-	// both resolve passes. Attachments are resolved twice per page -- declared
-	// attachments here, then diagrams discovered while rendering -- and each
-	// pass previously issued its own paginated fetch of the same list.
-	remoteAttachments, err := api.GetAttachments(target.ID)
+	// both resolve passes: declared attachments here, then diagrams discovered
+	// while rendering.
+	remoteAttachments, err := api.GetAttachments(ctx, target.ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to get attachments for page %s: %w", target.ID, err)
+		return "", fmt.Errorf("unable to get attachments for page %s: %w", target.ID, err)
 	}
 
-	attaches, remoteAttachments, err := attachment.ResolveAttachmentsWithRemotes(
+	attaches, remoteAttachments, err := uploadAttachments(
+		ctx,
 		api, target, localAttachments, remoteAttachments,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to create/update attachments: %w", err)
+		return "", fmt.Errorf("unable to create/update attachments: %w", err)
 	}
 
 	attachmentLinks := attachment.NewResolver(attaches)
 
-	if config.DropH1 {
-		log.Info().Msg("the leading H1 heading will be excluded from the Confluence output")
-	}
+	cfg.ResolveAttachment = func(target string) string { return attachmentLinks.ResolveContext(ctx, target) }
 
-	imageAlign, err := getImageAlign(config.ImageAlign, meta)
+	html, inlineAttachments, err := markdown.CompileMarkdown(ctx, doc.markdown, r.std, file, cfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to determine image-align: %w", err)
+		return "", fmt.Errorf("unable to compile markdown: %w", err)
 	}
 
-	cfg := types.MarkConfig{
-		MermaidScale:     config.MermaidScale,
-		MermaidOutput:    config.MermaidOutput,
-		MermaidBundle:    config.MermaidBundle,
-		D2Output:         config.D2Output,
-		D2Scale:          config.D2Scale,
-		D2BundleRemote:   config.D2BundleRemote,
-		MathFormat:       config.MathFormat,
-		MathScale:        config.MathScale,
-		DropFirstH1:      config.DropH1,
-		StripNewlines:    config.StripLinebreaks,
-		Features:         config.Features,
-		ImageAlign:       imageAlign,
-		AttachReferenced: config.AttachReferenced,
-		IncludePath:      config.IncludePath,
-		ResolveLink:      resolveLink,
-
-		ResolveAttachment: attachmentLinks.Resolve,
-	}
-
-	html, inlineAttachments, err := markmd.CompileMarkdown(markdown, std, file, cfg)
+	html = headerHTML + html
+	inlineAttachments, err = withHeaderAttachments(file, attaches, inlineAttachments, headerAttachments)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to compile markdown: %w", err)
+		return "", err
 	}
 
-	// Kept for the report as well as the log. Reaching this line with any of
-	// them means the run was told to warn rather than fail, since otherwise
-	// reportBrokenLinks has already ended it.
-	brokenLinks := resolver.Broken()
-	if err := reportBrokenLinks(brokenLinks, file, config.CheckLinksWarnOnly); err != nil {
-		return nil, nil, err
+	if err := reportBrokenLinks(doc.resolver.Broken(), doc.warnings, r.config.Links.CheckLinksWarnOnly); err != nil {
+		return "", err
 	}
 
 	// Only knowable once the document has been walked.
 	for _, unused := range attachmentLinks.Unused(attaches) {
-		log.Warn().Msgf("unused attachment: %s", unused)
+		doc.warnings.Add(report.WarningAttachment, "unused attachment: %s", unused)
 	}
 
-	if _, _, err = attachment.ResolveAttachmentsWithRemotes(
+	if _, _, err = uploadAttachments(
+		ctx,
 		api, target, inlineAttachments, remoteAttachments,
 	); err != nil {
-		return nil, nil, fmt.Errorf("unable to create/update attachments: %w", err)
+		return "", fmt.Errorf("unable to create/update attachments: %w", err)
 	}
 
 	var layout, sidebar string
-	var labels []string
-	var contentAppearance, emoji string
-
 	if meta != nil {
 		layout = meta.Layout
 		sidebar = meta.Sidebar
-		labels = meta.Labels
-		contentAppearance = meta.ContentAppearance
-		emoji = meta.Emoji
 	}
 
-	html, err = wrapLayout(std, layout, sidebar, html)
+	html, err = wrapLayout(r.std, layout, sidebar, html)
 	if err != nil {
-		return nil, nil, err
+		return "", err
 	}
 
-	var finalVersionMessage string
-	shouldUpdatePage := true
+	return html, nil
+}
 
-	if config.ChangesOnly {
-		contentHash := contentFingerprint(html, contentAppearance, metadata.NormalizeContentAppearance(config.ContentAppearance), emoji)
-		log.Debug().Msgf("content hash: %s", contentHash)
+// preserveComments merges the inline comments on the published page into the
+// body about to replace it, refreshing dest.page from Confluence on the way.
+func (r *publishRun) preserveComments(ctx context.Context, doc *document, dest *destination, html string) (string, error) {
+	pg, err := r.api.GetPageByIDExpanded(ctx, dest.page.ID, "ancestors,version,body.storage")
+	if err != nil {
+		return "", fmt.Errorf("unable to retrieve page body for comments: %w", err)
+	}
+	dest.page = pg
 
-		if previous := readContentHash(target.Version.Message); previous != "" {
-			log.Debug().Msgf("previous content hash: %s", previous)
-			if previous == contentHash {
-				if titleChanged {
-					log.Info().Msgf("page %q is unchanged but is being retitled", target.Title)
-				} else {
-					log.Info().Msgf("page %q is already up to date", target.Title)
-					shouldUpdatePage = false
-				}
-			}
-		}
-
-		finalVersionMessage = formatVersionMessage(config.VersionMessage, contentHash)
-	} else {
-		finalVersionMessage = config.VersionMessage
+	// The refetch carries the title Confluence holds now, which is the old
+	// one whenever this run is renaming the page: the new title is staged
+	// on the object that was just replaced and is not published until the
+	// update. Without this the rename is dropped silently, and the manifest
+	// goes on to record a title the page does not carry -- which then
+	// misresolves every parent that names it.
+	if dest.titleChanged && doc.meta != nil {
+		pg.Title = doc.meta.Title
 	}
 
-	// Only fetch the old body and inline comments when we know the page will
-	// actually be updated. This avoids unnecessary API round-trips for no-op
-	// runs (e.g. when --changes-only determines the content is unchanged).
-	if shouldUpdatePage && config.PreserveComments && !pageCreated {
-		pg, err := api.GetPageByIDExpanded(target.ID, "ancestors,version,body.storage")
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to retrieve page body for comments: %w", err)
-		}
-		target = pg
-
-		// The refetch carries the title Confluence holds now, which is the old
-		// one whenever this run is renaming the page: the new title is staged
-		// on the object that was just replaced and is not published until the
-		// update below. Without this the rename is dropped silently, and the
-		// manifest goes on to record a title the page does not carry -- which
-		// then misresolves every parent that names it.
-		if titleChanged && meta != nil {
-			target.Title = meta.Title
-		}
-
-		comments, err := api.GetInlineComments(target.ID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to retrieve inline comments: %w", err)
-		}
-
-		html, err = mergeComments(html, target.Body.Storage.Value, comments)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to merge inline comments: %w", err)
-		}
+	inlineComments, err := r.api.GetInlineComments(ctx, pg.ID)
+	if err != nil {
+		return "", fmt.Errorf("unable to retrieve inline comments: %w", err)
 	}
 
-	if shouldUpdatePage {
-		// Checked here rather than anywhere earlier because this is the body
-		// that is actually sent: after the layout wrap, and after any inline
-		// comments have been merged back into it.
-		if err := markmd.CheckWellFormed(html); err != nil {
-			return nil, nil, err
-		}
-
-		err = api.UpdatePage(
-			target,
-			html,
-			config.MinorEdit,
-			finalVersionMessage,
-			contentAppearance,
-			emoji,
-		)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to update page: %w", err)
-		}
+	html, err = comments.MergeWithWarningsContext(ctx, html, pg.Body.Storage.Value, inlineComments, doc.warnings)
+	if err != nil {
+		return "", fmt.Errorf("unable to merge inline comments: %w", err)
 	}
 
-	// Recorded after the write, not before it. The mapping asserts what is on
-	// the page -- the title it carries and a fingerprint of the source that
-	// produced its body -- and the manifest is now saved however the run ends,
-	// so recording first meant a body that was refused as malformed, or an
-	// update that failed, still left the mapping claiming both. The fingerprint
-	// is what rename detection matches on, so the next run would then read a
-	// document it had never published as unchanged.
-	if tracker != nil && meta != nil {
-		if err := tracker.Record(meta.Space, file, target.ID, meta.Title, sourceHash); err != nil {
-			return nil, nil, fmt.Errorf("unable to record page mapping for %q: %w", file, err)
-		}
+	return html, nil
+}
 
-		if hierarchy != nil && !meta.DeclaredParents {
-			if err := recordDirectoryPages(tracker, target, hierarchy, file, meta.Space); err != nil {
-				return nil, nil, err
-			}
-		}
+// writePage sends the page's new body.
+func (r *publishRun) writePage(ctx context.Context, doc *document, target *confluence.PageInfo, html, versionMessage string) error {
+	// Checked here rather than anywhere earlier because this is the body
+	// that is actually sent: after the layout wrap, and after any inline
+	// comments have been merged back into it.
+	if err := markdown.CheckWellFormed(html); err != nil {
+		return err
 	}
 
-	// What --no-overwrite compares against on the next run. UpdatePage advances
-	// the version it was given, so this reads the same either way: a run that
-	// wrote nothing still records what it found, so that a page nobody touches
-	// gets a version on the first run rather than staying unguarded forever.
-	if tracker != nil && meta != nil {
-		if err := tracker.RecordVersion(meta.Space, file, target.Version.Number); err != nil {
-			return nil, nil, fmt.Errorf("unable to record page version for %q: %w", file, err)
-		}
+	contentAppearance, emoji := appearanceOf(doc.meta)
+
+	if err := r.api.UpdatePage(
+		ctx,
+		target,
+		html,
+		confluence.UpdateOptions{
+			MinorEdit:      r.config.Update.MinorEdit,
+			VersionMessage: versionMessage,
+			Appearance:     contentAppearance,
+			Emoji:          emoji,
+		},
+	); err != nil {
+		return fmt.Errorf("unable to update page: %w", err)
 	}
+
+	return nil
+}
+
+// applySettings syncs what the document asks of its page besides the body --
+// labels, properties and the edit lock -- and returns where the page asked to
+// sit among its siblings, applied once the whole run is known, since a
+// position only means something next to the others.
+func (r *publishRun) applySettings(ctx context.Context, doc *document, dest *destination) (*page.Ordered, error) {
+	meta, target := doc.meta, dest.page
 
 	if meta != nil {
-		if err := updateLabels(api, target, labels, config.AppendLabels); err != nil {
-			return nil, nil, err
+		if err := r.api.UpdateLabels(ctx, target, meta.Labels, r.config.Update.AppendLabels); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1510,52 +3316,37 @@ func processFile(file string, api *confluence.API, config Config, std *stdlib.Li
 	// No dry-run branch here: a dry run returns long before this, when the
 	// compiled page would have been printed or, under --changes-only, compared.
 	if err := page.ApplyProperties(
-		api, target.ID,
-		page.MergeProperties(globalProperties, documentProperties),
+		ctx,
+		r.api, target.ID,
+		page.MergeProperties(r.globalProperties, documentProperties),
 	); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	// Where this page asked to sit among its siblings. Applied once the whole
-	// run is known, since a position only means something next to the others.
 	var placement *page.Ordered
 	if meta != nil && meta.Order != nil {
 		placement = &page.Ordered{
 			PageID:   target.ID,
-			ParentID: page.ParentIDFor(target, resolvedParent),
+			ParentID: page.ParentIDFor(target, dest.parent),
 			Title:    target.Title,
 			Order:    *meta.Order,
+			Warnings: doc.warnings,
 		}
 	}
 
-	if config.EditLock {
-		log.Info().Msgf(
-			`edit locked on page %q by user %q to prevent manual edits`,
+	if r.config.Update.EditLock {
+		logctx.From(ctx).Info().Msgf(
+			`edit locked on page %q by the authenticated user to prevent manual edits`,
 			target.Title,
-			config.Username,
 		)
-		if err := api.RestrictPageUpdates(target, config.Username); err != nil {
-			return nil, nil, fmt.Errorf("unable to restrict page updates: %w", err)
+		// The user r.api logs in as, which is not necessarily the one
+		// Connection names: a Publisher is handed its api.
+		if err := r.api.RestrictPageUpdates(ctx, target, ""); err != nil {
+			return nil, fmt.Errorf("unable to restrict page updates: %w", err)
 		}
 	}
 
-	// Recorded last, once everything asked of the page has been done. It used
-	// to be recorded before the body was even checked for being well-formed,
-	// so a page whose update, labels or properties then failed was reported
-	// as published -- and in the second pass, where nothing recorded the
-	// failure over it, that is what the report went on saying.
-	status := report.StatusPublished
-	if !shouldUpdatePage {
-		status = report.StatusUnchanged
-	}
-	results.AddPage(report.Page{
-		File: file, Status: status,
-		Space: spaceOf(meta), Title: target.Title,
-		PageID: target.ID, URL: api.BaseURL + target.Links.Full,
-		Warnings: brokenLinks,
-	})
-
-	return target, placement, nil
+	return placement, nil
 }
 
 // wrapLayout puts the compiled body inside the page's layout, which is what is
@@ -1582,1065 +3373,21 @@ func wrapLayout(std *stdlib.Lib, layout, sidebar, body string) (string, error) {
 	return buffer.String(), nil
 }
 
-// attachmentPreview resolves the links a real run would write for a page's
-// attachments, without uploading anything.
-//
-// The fingerprint covers those links, so comparing without them would call a
-// page changed whenever it links a file. An attachment the page does not hold
-// yet, or holds in other bytes, is uploaded by a real run and gets a link that
-// does not exist until then: a page that links it has a changed body. The
-// upload itself is a change to the page either way, which uploads reports.
-type attachmentPreview struct {
-	links *attachment.Resolver
-
-	// remotes is what the page holds now, and declared whether a real run
-	// would upload any of the attachments its headers declare.
-	remotes  []confluence.AttachmentInfo
-	declared bool
-
-	// marker stands in for a link that does not exist until the attachment is
-	// uploaded. Finding it in the compiled page is how a page that links one is
-	// told from one that merely embeds it, which names the file and not the
-	// link. Random per preview, so text in the document cannot be mistaken for it.
-	marker string
-}
-
-// settle reports whether body links an attachment whose link a real run would
-// change, and returns it with the stand-in links read as the file's name.
-func (p *attachmentPreview) settle(body string) (string, bool) {
-	if p == nil || !strings.Contains(body, p.marker) {
-		return body, false
-	}
-
-	return strings.ReplaceAll(body, p.marker, ""), true
-}
-
-// uploads reports whether a real run would upload any attachment to the page:
-// one its headers declare, or one found while compiling it -- an embedded
-// image, a rendered diagram -- whose checksum the page does not hold. The
-// latter are asked the way a real run decides them, so two of them that
-// flatten to one name fail here as they fail there. A preview of a page that
-// does not exist yet (p is nil) only checks that.
-func (p *attachmentPreview) uploads(inline []attachment.Attachment) (bool, error) {
-	var remotes []confluence.AttachmentInfo
-	if p != nil {
-		remotes = p.remotes
-	}
-
-	_, pending, err := attachment.Pending(inline, remotes)
-	if err != nil {
-		return false, fmt.Errorf("unable to resolve attachments: %w", err)
-	}
-
-	return p != nil && (p.declared || len(pending) > 0), nil
-}
-
-func previewAttachmentLinks(
-	api *confluence.API,
-	target *confluence.PageInfo,
-	base string,
-	meta *metadata.Meta,
-) (*attachmentPreview, error) {
-	var declared []string
-	if meta != nil {
-		declared = meta.Attachments
-	}
-
-	local, err := attachment.ResolveLocalAttachments(vfs.LocalOS, base, declared)
-	if err != nil {
-		return nil, fmt.Errorf("unable to locate attachments: %w", err)
-	}
-
-	if target == nil {
-		// Nothing to link against on a page that does not exist yet, but two
-		// files that flatten to one name still fail a real run before it
-		// writes anything, so they fail the preview too.
-		if _, _, err := attachment.Pending(local, nil); err != nil {
-			return nil, fmt.Errorf("unable to resolve attachments: %w", err)
-		}
-
-		return nil, nil
-	}
-
-	remotes, err := api.GetAttachments(target.ID)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get attachments for page %s: %w", target.ID, err)
-	}
-
-	// Asked the way a real run decides it, so what it refuses -- two files
-	// that flatten to one name -- is refused here too.
-	existing, uploads, err := attachment.Pending(local, remotes)
-	if err != nil {
-		return nil, fmt.Errorf("unable to resolve attachments: %w", err)
-	}
-
-	var nonce [8]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, fmt.Errorf("unable to generate a placeholder for pending attachment links: %w", err)
-	}
-	marker := "/mark-dry-run-pending-" + hex.EncodeToString(nonce[:]) + "/"
-
-	// By filename, so a file declared twice is linked under each spelling, as
-	// a real run links it.
-	links := make(map[string]string, len(local))
-	for _, item := range existing {
-		links[item.Filename] = item.Link
-	}
-	for _, item := range uploads {
-		links[item.Filename] = marker + item.Filename
-	}
-
-	linked := make([]attachment.Attachment, 0, len(local))
-	for _, item := range local {
-		item.Link = links[item.Filename]
-		linked = append(linked, item)
-	}
-
-	return &attachmentPreview{
-		links:    attachment.NewResolver(linked),
-		marker:   marker,
-		remotes:  remotes,
-		declared: len(uploads) > 0,
-	}, nil
-}
-
-// previewChange says whether a real run would change the page, using the same
-// comparison it does for the body, and logs the answer.
-//
-// others are what a real run would do to the page besides writing its body --
-// moving it, say -- which it does whatever the body comparison finds, so any of
-// them makes the page one that would change. They come back as the reason.
-func previewChange(
-	body string,
-	existing *confluence.PageInfo,
-	relinked bool,
-	others []string,
-	file string,
-	config Config,
-	meta *metadata.Meta,
-	std *stdlib.Lib,
-) (string, string, error) {
-	if existing == nil {
-		log.Info().Msgf("%s: page would be created", file)
-
-		return report.StatusWouldCreate, "", nil
-	}
-
-	var layout, sidebar, appearance, emoji, title string
-	if meta != nil {
-		layout, sidebar, appearance, emoji, title = meta.Layout, meta.Sidebar, meta.ContentAppearance, meta.Emoji, meta.Title
-	}
-
-	wrapped, err := wrapLayout(std, layout, sidebar, body)
-	if err != nil {
-		return "", "", err
-	}
-
-	hash := contentFingerprint(wrapped, appearance, metadata.NormalizeContentAppearance(config.ContentAppearance), emoji)
-	retitled := meta != nil && existing.Title != title
-	reason := strings.Join(others, "; ")
-
-	switch {
-	case retitled:
-		log.Info().Msgf("%s: page %q would be retitled to %q", file, existing.Title, title)
-	case relinked:
-		log.Info().Msgf("%s: page %q would be updated, with an attachment it does not have yet", file, existing.Title)
-	case readContentHash(existing.Version.Message) == hash:
-		if len(others) == 0 {
-			log.Info().Msgf("%s: page %q is already up to date", file, existing.Title)
-
-			return report.StatusUnchanged, "", nil
-		}
-
-		log.Info().Msgf("%s: page %q has an unchanged body but %s", file, existing.Title, reason)
-	default:
-		log.Info().Msgf("%s: page %q would be updated", file, existing.Title)
-	}
-
-	return report.StatusWouldUpdate, reason, nil
-}
-
-// previewTrackedResolution says what a real run would have done with a document
-// the title lookup could not place.
-//
-// A dry run that reports a new page for every rename and retitle the real run
-// would have handled in place is worse than no dry run, because it is confidently
-// wrong about the one thing somebody is checking.
-func previewTrackedResolution(
-	tracker *manifest.Store,
-	api *confluence.API,
-	meta *metadata.Meta,
-	file string,
-	sourceHash string,
-) (*confluence.PageInfo, error) {
-	if tracker == nil || meta == nil {
-		return nil, nil
-	}
-
-	// Errors stop the preview as they stop a real run: reporting "would create"
-	// over a lookup that failed would hide the duplicate a real run refuses to make.
-	pg, err := resolveTrackedPage(tracker, api, meta, file)
-	if err != nil {
-		return nil, err
-	}
-
-	if pg != nil {
-		log.Info().Msgf(
-			"%s would be published to the existing page %s, retitled from %q to %q",
-			file, pg.ID, pg.Title, meta.Title,
-		)
-
-		return pg, nil
-	}
-
-	pg, err = resolveRenamedFile(tracker, api, meta, file, sourceHash)
-	if err != nil {
-		return nil, err
-	}
-
-	if pg != nil {
-		log.Info().Msgf(
-			"%s would be treated as a rename of an already published document, updating page %s",
-			file, pg.ID,
-		)
-
-		return pg, nil
-	}
-
-	log.Info().Msgf("%s would be published as a new page %q", file, meta.Title)
-
-	return nil, nil
-}
-
-// resolveTrackedPage returns the page this file published to on a previous run,
-// for the case where looking the page up by title found nothing.
-//
-// That lookup failing is ambiguous: the page may be new, or it may be the same
-// page under a title that has since changed -- through the Title header, the
-// leading H1, or a rename feeding --title-from-filename. Without the manifest
-// the two are indistinguishable and mark publishes a duplicate.
-//
-// Returning (nil, nil) means "no answer, carry on and create", which covers both
-// a file that has genuinely never been published and one whose recorded page has
-// since been deleted in Confluence. Neither is a failure worth stopping for.
-func resolveTrackedPage(
-	tracker *manifest.Store,
-	api *confluence.API,
-	meta *metadata.Meta,
-	file string,
-) (*confluence.PageInfo, error) {
-	if tracker == nil || meta == nil {
-		return nil, nil
-	}
-
-	entry, ok, err := tracker.Lookup(meta.Space, file)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read page mapping for %q: %w", file, err)
-	}
-	if !ok {
-		return nil, nil
-	}
-
-	pg, err := api.GetPageByID(entry.PageID)
-	if err != nil {
-		// Only a page that is genuinely gone may fall through to being created
-		// again. Treating every failure that way would mean a network blip
-		// publishes a duplicate -- precisely the outcome this exists to prevent
-		// -- so anything else stops the run and is reported.
-		if !errors.Is(err, confluence.ErrNotFound) {
-			return nil, fmt.Errorf(
-				"unable to load page %s recorded for %q: %w", entry.PageID, file, err,
-			)
-		}
-		log.Warn().Msgf(
-			"%s was published to page %s, which no longer exists; a new page will be created",
-			file, entry.PageID,
-		)
-		return nil, nil
-	}
-
-	if pg.Title != meta.Title {
-		log.Info().Msgf(
-			"%s was published as %q and is now %q; retitling page %s rather than creating a second one",
-			file, pg.Title, meta.Title, pg.ID,
-		)
-	}
-
-	return pg, nil
-}
-
-// refreshStaleParents rewrites parent titles that no longer resolve to the
-// titles those pages carry now.
-//
-// mark names a parent by title and creates it when the title is not found, so
-// renaming a page that others declare as their parent strands them: an empty
-// page appears under the old title and the real one's children are moved
-// beneath it. Tracking makes that more likely rather than less, because the
-// parent is now renamed in place instead of being duplicated somewhere visible.
-//
-// Two records are consulted, in order of how precisely each answers the
-// question. The chain a document declares was recorded when it last resolved,
-// so it names the page that held this exact position -- including a parent
-// nobody publishes from the repository, which is what most parents are. Failing
-// that, a title mark itself published is followed, and only when exactly one
-// page was published under it. Anything ambiguous, or a title neither record
-// has seen, is left exactly as written -- a parent that is genuinely meant to
-// be created still is.
-//
-// The rewrite happens here rather than inside ancestry resolution because
-// everything downstream compares titles: validation, the decision that a page
-// is misplaced, and the lookup that walks the chain. Repairing the title once,
-// before any of them run, leaves them all agreeing.
-func refreshStaleParents(tracker *manifest.Store, api *confluence.API, meta *metadata.Meta) error {
-	if tracker == nil {
-		return nil
-	}
-
-	// Keys name the chain as the document declares it, which is not what
-	// meta.Parents holds once an earlier entry has been rewritten. A chain
-	// whose first parent was also renamed would otherwise be looked up under a
-	// name it was never recorded under.
-	declared := slices.Clone(meta.Parents)
-
-	for i, title := range declared {
-		// FindPage is memoised, and ancestry resolution is about to ask the
-		// same question, so this costs nothing on the common path where the
-		// parent is exactly where it says it is.
-		existing, err := api.FindPage(meta.Space, title, "page")
-		if err != nil {
-			// A lookup that failed is not a parent that is missing. Reading it
-			// as one leaves the stale title in place, and a stale title is
-			// exactly the condition this exists to prevent: ancestry creates an
-			// empty page under the old name and moves the real one's children
-			// beneath it. resolveTrackedPage refuses the same conflation.
-			return fmt.Errorf(
-				"unable to look up parent %q in space %q: %w", title, meta.Space, err,
-			)
-		}
-		if existing != nil {
-			continue
-		}
-
-		pageID, ok, err := tracker.LookupParent(meta.Space, page.ParentPathKey(declared[:i+1]))
-		if err != nil {
-			return fmt.Errorf("unable to check whether parent %q was renamed: %w", title, err)
-		}
-		if !ok {
-			pageID, ok, err = tracker.ResolveStaleTitle(meta.Space, title)
-			if err != nil {
-				return fmt.Errorf("unable to check whether parent %q was renamed: %w", title, err)
-			}
-			if !ok {
-				continue
-			}
-		}
-
-		renamed, err := api.GetPageByID(pageID)
-		if err != nil {
-			// Only a recorded page that is genuinely gone may be passed over.
-			// Anything else is a failure to read, and carrying on with the old
-			// title turns a network blip into a duplicate parent.
-			if !errors.Is(err, confluence.ErrNotFound) {
-				return fmt.Errorf(
-					"unable to load page %s recorded for parent %q: %w", pageID, title, err,
-				)
-			}
-
-			log.Warn().Msgf(
-				"parent %q was recorded as page %s, which no longer exists; leaving the title as written",
-				title, pageID,
-			)
-
-			continue
-		}
-		if renamed == nil || renamed.Title == title {
-			continue
-		}
-
-		log.Info().Msgf(
-			"parent %q was renamed to %q; using it rather than creating a page under the old title",
-			title, renamed.Title,
-		)
-		meta.Parents[i] = renamed.Title
-	}
-
-	return nil
-}
-
-// resolveRenamedFile returns the page a document published to under a previous
-// path, for a document whose own path is not recorded.
-//
-// A rename is not visible as an event. It shows up as one path that has stopped
-// appearing and another that has started, and the only thing tying them
-// together is what the file contains -- which is how git recovers renames too,
-// after the fact and by similarity rather than by being told.
-//
-// Returning (nil, nil) means no confident answer, and a new page is created.
-// That is the right way to be wrong here: a duplicate is a nuisance, where
-// rebinding onto the wrong page overwrites a document nobody asked to change.
-func resolveRenamedFile(
-	tracker *manifest.Store,
-	api *confluence.API,
-	meta *metadata.Meta,
-	file string,
-	sourceHash string,
-) (*confluence.PageInfo, error) {
-	if tracker == nil || meta == nil {
-		return nil, nil
-	}
-
-	previous, entry, ok, err := tracker.ResolveRenamed(meta.Space, sourceHash)
-	if err != nil {
-		return nil, fmt.Errorf("unable to check whether %q was renamed: %w", file, err)
-	}
-	if !ok {
-		return nil, nil
-	}
-
-	pg, err := api.GetPageByID(entry.PageID)
-	if err != nil {
-		if !errors.Is(err, confluence.ErrNotFound) {
-			return nil, fmt.Errorf(
-				"unable to load page %s recorded for %q: %w", entry.PageID, previous, err,
-			)
-		}
-		// Recorded but gone, so there is nothing to rename. Drop the entry so it
-		// stops being offered, and let the document be published afresh.
-		log.Warn().Msgf("%s was published to page %s, which no longer exists", previous, entry.PageID)
-		return nil, tracker.Forget(meta.Space, previous)
-	}
-
-	log.Info().Msgf(
-		"%s has the content %s published as page %s; treating it as a rename rather than a new page",
-		file, previous, pg.ID,
-	)
-
-	// The old path is gone. Left in place it would be reported as a deleted
-	// file on every run from here on.
-	if err := tracker.Forget(meta.Space, previous); err != nil {
-		return nil, err
-	}
-
-	return pg, nil
-}
-
-// labelChanges reads a page's labels and says which updateLabels would add and
-// which it would remove. A dry run asks it too, so the two agree.
-func labelChanges(
-	api *confluence.API,
-	target *confluence.PageInfo,
-	metaLabels []string,
-	appendOnly bool,
-) (add, del []string, err error) {
-	// Nothing to add, and appending removes nothing: no need to read the labels.
-	if appendOnly && len(metaLabels) == 0 {
-		return nil, nil, nil
-	}
-
-	labelInfo, err := api.GetPageLabels(target, "global")
-	if err != nil {
-		return nil, nil, err
-	}
-
-	log.Debug().Msg("Page Labels:")
-	log.Debug().Interface("labels", labelInfo.Labels).Send()
-	log.Debug().Msg("Meta Labels:")
-	log.Debug().Interface("labels", metaLabels).Send()
-
-	if !appendOnly {
-		del = determineLabelsToRemove(labelInfo, metaLabels)
-	}
-	log.Debug().Msg("Del Labels:")
-	log.Debug().Interface("labels", del).Send()
-
-	add = determineLabelsToAdd(metaLabels, labelInfo)
-	log.Debug().Msg("Add Labels:")
-	log.Debug().Interface("labels", add).Send()
-
-	return add, del, nil
-}
-
-// updateLabels brings a page's labels in line with what its document asks for.
-//
-// Whether that means removing the others is the caller's choice. A page's
-// labels are not only mark's to decide: teams label pages in Confluence to
-// drive macros, searches and reports, and removing a label somebody added there
-// destroys work no document ever mentioned. Appending leaves them, at the cost
-// of a label outliving the Label header that introduced it -- which is visible
-// and reversible, unlike the deletion.
-func updateLabels(api *confluence.API, target *confluence.PageInfo, metaLabels []string, appendOnly bool) error {
-	addLabels, delLabels, err := labelChanges(api, target, metaLabels, appendOnly)
-	if err != nil {
-		return err
-	}
-
-	if len(addLabels) > 0 {
-		if _, err = api.AddPageLabels(target, addLabels); err != nil {
-			return fmt.Errorf("error adding labels: %w", err)
-		}
-	}
-
-	for _, label := range delLabels {
-		if _, err = api.DeletePageLabel(target, label); err != nil {
-			return fmt.Errorf("error deleting label %q: %w", label, err)
-		}
-	}
-
-	return nil
-}
-
-func determineLabelsToRemove(labelInfo *confluence.LabelInfo, metaLabels []string) []string {
-	var labels []string
-	for _, label := range labelInfo.Labels {
-		if !slices.ContainsFunc(metaLabels, func(metaLabel string) bool {
-			return strings.EqualFold(metaLabel, label.Name)
-		}) {
-			labels = append(labels, label.Name)
-		}
-	}
-	return labels
-}
-
-func determineLabelsToAdd(metaLabels []string, labelInfo *confluence.LabelInfo) []string {
-	var labels []string
-	for _, metaLabel := range metaLabels {
-		if !slices.ContainsFunc(labelInfo.Labels, func(label confluence.Label) bool {
-			return strings.EqualFold(label.Name, metaLabel)
-		}) {
-			labels = append(labels, metaLabel)
-		}
-	}
-	return labels
-}
-
 func getImageAlign(align string, meta *metadata.Meta) (string, error) {
 	if meta != nil && meta.ImageAlign != "" {
 		align = meta.ImageAlign
 	}
 
-	if align != "" {
-		align = strings.ToLower(strings.TrimSpace(align))
-		if align != "left" && align != "center" && align != "right" {
-			return "", fmt.Errorf(
-				`unknown image-align %q, expected one of: left, center, right`,
-				align,
-			)
-		}
-		return align, nil
-	}
-
-	return "", nil
-}
-
-func sha1Hash(input string) string {
-	h := sha1.New() //nolint:gosec // G401: see the crypto/sha1 import comment
-	h.Write([]byte(input))
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// contentFingerprint is what --changes-only compares: the body, and the page
-// properties published alongside it.
-//
-// The body alone let a change to nothing but the Emoji or Content-Appearance
-// header be skipped as "already up to date", although both are sent with the
-// body and only take effect when it is.
-//
-// Each property is folded in only when it differs from what a page without
-// the header gets -- no emoji, and the appearance --content-appearance gives,
-// full width unless it says otherwise -- so that the fingerprint of such a page
-// is the body's hash exactly as before, whatever that flag is set to. Every
-// page already stamped by an earlier mark would otherwise look changed and be
-// republished once, across every space, on the first run after upgrading.
-// Pages that do carry one of the headers are republished once, which is the
-// price of finding out. Changing --content-appearance itself is, as before,
-// not something --changes-only notices.
-func contentFingerprint(html, appearance, defaultAppearance, emoji string) string {
-	if emoji == "" && (appearance == "" || appearance == defaultAppearance) {
-		return sha1Hash(html)
-	}
-
-	return sha1Hash(html + "\x00mark:content-appearance=" + appearance + "\x00mark:emoji=" + emoji)
-}
-
-var (
-	contentHashLeading  = regexp.MustCompile(`^\[v([a-f0-9]{40})]`)
-	contentHashTrailing = regexp.MustCompile(`\[v([a-f0-9]{40})]$`)
-)
-
-// readContentHash recovers the fingerprint formatVersionMessage wrote, or "" if
-// the message carries none.
-//
-// Both layouts have to be read: mark writes the tag first, but pages stamped
-// before that change carry it last, and if those stopped matching then the
-// first run after upgrading would rewrite every page in every space once --
-// exactly what --changes-only exists to prevent.
-//
-// Both are anchored. Matching the tag anywhere would also read one the operator
-// happened to put in --version-message -- someone quoting a previous message,
-// say -- and prefer it over the real one. The consequence is mild, an update
-// that was not needed rather than a change that was missed, but the position is
-// free information and there is no reason to discard it.
-//
-// Leading wins, because that is what mark writes now; trailing is only
-// consulted for pages it has not yet restamped.
-func readContentHash(message string) string {
-	if m := contentHashLeading.FindStringSubmatch(message); m != nil {
-		return m[1]
-	}
-	if m := contentHashTrailing.FindStringSubmatch(message); m != nil {
-		return m[1]
-	}
-	return ""
-}
-
-// formatVersionMessage puts the content fingerprint in front of the operator's
-// message.
-//
-// Confluence bounds the version message, and it used to be appended -- so a
-// long --version-message (a commit subject, say) could push the tag past the
-// limit and have it truncated away. Nothing failed loudly: the tag simply never
-// matched on the next run, and --changes-only quietly degraded to updating
-// every page every time, which is precisely the failure nobody notices.
-//
-// Leading with the tag means truncation eats the operator's prose, which is
-// recoverable and visible, instead of the machinery that has to round-trip.
-func formatVersionMessage(message, contentHash string) string {
-	tag := fmt.Sprintf("[v%s]", contentHash)
-	if message == "" {
-		return tag
-	}
-	return tag + " " + message
-}
-
-// htmlTextReplacer is the replacer behind htmlEscapeText.
-var htmlTextReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
-
-// htmlEscapeText escapes only the characters that Confluence storage HTML
-// always encodes in text nodes (&, <, >). Unlike html.EscapeString it does NOT
-// escape single-quotes or double-quotes, because those are frequently left
-// unescaped inside text nodes by the Confluence editor and by mark's own
-// renderer, so escaping them would prevent the selection-search from finding
-// a valid match.
-func htmlEscapeText(s string) string {
-	return htmlTextReplacer.Replace(s)
-}
-
-// truncateSelection returns a truncated preview of s for use in log messages,
-// capped at maxRunes runes, with an ellipsis appended when trimmed.
-func truncateSelection(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "…"
-}
-
-// contextBefore returns up to maxBytes of s ending at byteEnd, trimmed
-// forward to the nearest valid UTF-8 rune start so the slice is never
-// split across a multi-byte sequence.
-func contextBefore(s string, byteEnd, maxBytes int) string {
-	start := byteEnd - maxBytes
-	if start < 0 {
-		start = 0
-	}
-	for start < byteEnd && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return s[start:byteEnd]
-}
-
-// contextAfter returns up to maxBytes of s starting at byteStart, trimmed
-// back to the nearest valid UTF-8 rune start so the slice is never split
-// across a multi-byte sequence.
-func contextAfter(s string, byteStart, maxBytes int) string {
-	end := byteStart + maxBytes
-	if end >= len(s) {
-		return s[byteStart:]
-	}
-	for end > byteStart && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[byteStart:end]
-}
-
-func levenshteinDistance(s1, s2 string) int {
-	r1 := []rune(s1)
-	r2 := []rune(s2)
-
-	if len(r1) == 0 {
-		return len(r2)
-	}
-	if len(r2) == 0 {
-		return len(r1)
-	}
-
-	// Use two rolling rows instead of a full matrix to reduce allocations
-	// from O(m×n) to O(n). Swap r1/r2 so r2 is the shorter string, keeping
-	// the row width (len(r2)+1) as small as possible.
-	if len(r1) < len(r2) {
-		r1, r2 = r2, r1
-	}
-
-	prev := make([]int, len(r2)+1)
-	curr := make([]int, len(r2)+1)
-
-	for j := range prev {
-		prev[j] = j
-	}
-
-	for i := 1; i <= len(r1); i++ {
-		curr[0] = i
-		for j := 1; j <= len(r2); j++ {
-			cost := 0
-			if r1[i-1] != r2[j-1] {
-				cost = 1
-			}
-			curr[j] = min(
-				prev[j]+1,      // deletion
-				curr[j-1]+1,    // insertion
-				prev[j-1]+cost, // substitution
-			)
-		}
-		prev, curr = curr, prev
-	}
-	return prev[len(r2)]
-}
-
-type commentContext struct {
-	before string
-	after  string
-}
-
-// maxCandidates is how many occurrences of each selection mergeComments
-// evaluates with Levenshtein distance; further occurrences are ignored to bound
-// CPU cost on pages where a selection is short or very common.
-const maxCandidates = 100
-
-// contextWindowBytes is the number of bytes of surrounding text captured as
-// context around each inline-comment marker. It is used both when extracting
-// context from oldBody and when scoring candidates in newBody.
-const contextWindowBytes = 100
-
-// mergeComments re-embeds inline comment markers from the Confluence API into
-// newBody (the updated storage HTML about to be uploaded). It extracts context
-// from each existing marker in oldBody and uses Levenshtein distance to
-// relocate each marker to the best-matching position in newBody, so comment
-// threads survive page edits even when the surrounding text has shifted.
-func mergeComments(newBody string, oldBody string, comments *confluence.InlineComments) (string, error) {
-	if comments == nil {
-		return newBody, nil
-	}
-	// 1. Extract context for each comment from oldBody
-	contexts := make(map[string]commentContext)
-	matches := markerRegex.FindAllStringSubmatchIndex(oldBody, -1)
-	for _, match := range matches {
-		ref := oldBody[match[2]:match[3]]
-		// context around the tag
-		before := contextBefore(oldBody, match[0], contextWindowBytes)
-		after := contextAfter(oldBody, match[1], contextWindowBytes)
-		contexts[ref] = commentContext{
-			before: before,
-			after:  after,
-		}
-	}
-
-	type replacement struct {
-		start     int
-		end       int
-		ref       string
-		selection string
-	}
-	var replacements []replacement
-	seenRefs := make(map[string]bool)
-
-	for _, comment := range comments.Results {
-		if comment.Extensions.Location != "inline" {
-			log.Debug().
-				Str("location", comment.Extensions.Location).
-				Str("ref", comment.Extensions.InlineProperties.MarkerRef).
-				Msg("comment ignored during inline marker merge: not an inline comment")
-			continue
-		}
-
-		ref := comment.Extensions.InlineProperties.MarkerRef
-		selection := comment.Extensions.InlineProperties.OriginalSelection
-
-		if seenRefs[ref] {
-			// Multiple results share the same MarkerRef (e.g. threaded replies).
-			// The marker only needs to be inserted once; skip duplicates.
-			continue
-		}
-		// Mark ref as seen immediately so subsequent results for the same ref
-		// (threaded replies) are always deduplicated, even if this one is dropped.
-		seenRefs[ref] = true
-
-		if selection == "" {
-			log.Warn().
-				Str("ref", ref).
-				Msg("inline comment skipped: original selection is empty; comment will be lost")
-			continue
-		}
-
-		ctx, hasCtx := contexts[ref]
-
-		// Build the list of forms to search for in newBody. The escaped form
-		// is tried first (normal XML text nodes). The raw form is appended as a
-		// fallback for text inside CDATA-backed macro bodies (e.g. ac:code),
-		// where < and > are stored unescaped inside <![CDATA[...]]>.
-		escapedSelection := htmlEscapeText(selection)
-		searchForms := []string{escapedSelection}
-		if selection != escapedSelection {
-			searchForms = append(searchForms, selection)
-		}
-
-		var bestStart = -1
-		var bestEnd = -1
-		var minDistance = 1000000
-
-		// Iterate over search forms; stop as soon as we have a definitive best.
-		candidates := 0
-		stopSearch := false
-		for _, form := range searchForms {
-			if stopSearch {
-				break
-			}
-			currentPos := 0
-			for {
-				index := strings.Index(newBody[currentPos:], form)
-				if index == -1 {
-					break
-				}
-				start := currentPos + index
-				end := start + len(form)
-
-				// Skip candidates that start or end in the middle of a multi-byte
-				// UTF-8 rune; such a match would produce invalid UTF-8 output.
-				if !utf8.RuneStart(newBody[start]) || (end < len(newBody) && !utf8.RuneStart(newBody[end])) {
-					currentPos = start + 1
-					continue
-				}
-
-				candidates++
-				if candidates > maxCandidates {
-					stopSearch = true
-					break
-				}
-
-				if !hasCtx {
-					// No context available; use the first occurrence.
-					bestStart = start
-					bestEnd = end
-					stopSearch = true
-					break
-				}
-
-				newBefore := contextBefore(newBody, start, contextWindowBytes)
-				newAfter := contextAfter(newBody, end, contextWindowBytes)
-
-				// Fast path: exact context match is the best possible result.
-				if newBefore == ctx.before && newAfter == ctx.after {
-					bestStart = start
-					bestEnd = end
-					stopSearch = true
-					break
-				}
-
-				// Lower-bound pruning: Levenshtein distance is at least the
-				// absolute difference in rune counts. Use rune counts (not byte
-				// lengths) to match the unit levenshteinDistance operates on,
-				// avoiding false skips for multibyte UTF-8 content.
-				lbBefore := utf8.RuneCountInString(ctx.before) - utf8.RuneCountInString(newBefore)
-				if lbBefore < 0 {
-					lbBefore = -lbBefore
-				}
-				lbAfter := utf8.RuneCountInString(ctx.after) - utf8.RuneCountInString(newAfter)
-				if lbAfter < 0 {
-					lbAfter = -lbAfter
-				}
-				if lbBefore+lbAfter >= minDistance {
-					currentPos = start + 1
-					continue
-				}
-
-				distance := levenshteinDistance(ctx.before, newBefore) + levenshteinDistance(ctx.after, newAfter)
-
-				if distance < minDistance {
-					minDistance = distance
-					bestStart = start
-					bestEnd = end
-				}
-
-				currentPos = start + 1
-			}
-		}
-
-		if bestStart != -1 {
-			replacements = append(replacements, replacement{
-				start:     bestStart,
-				end:       bestEnd,
-				ref:       ref,
-				selection: selection,
-			})
-		} else {
-			log.Warn().
-				Str("ref", ref).
-				Str("selection_preview", truncateSelection(selection, 50)).
-				Msg("inline comment dropped: selected text not found in new body; comment will be lost")
-		}
-	}
-
-	// Sort replacements from back to front to avoid offset issues.
-	// Use a stable sort with ref as a tie-breaker so the ordering is
-	// deterministic when two markers resolve to the same start offset.
-	slices.SortStableFunc(replacements, func(a, b replacement) int {
-		if a.start != b.start {
-			return b.start - a.start
-		}
-		if a.ref < b.ref {
-			return -1
-		}
-		if a.ref > b.ref {
-			return 1
-		}
-		return 0
-	})
-
-	// Apply replacements back-to-front. Track the minimum start of any
-	// applied replacement so that overlapping candidates (whose end exceeds
-	// that boundary) are dropped rather than producing nested or malformed
-	// <ac:inline-comment-marker> tags.
-	minAppliedStart := len(newBody)
-	for _, r := range replacements {
-		if r.end > minAppliedStart {
-			// This replacement overlaps with an already-applied one.
-			// Drop it and warn so the user knows the comment was skipped.
-			log.Warn().
-				Str("ref", r.ref).
-				Str("selection_preview", truncateSelection(r.selection, 50)).
-				Int("start", r.start).
-				Int("end", r.end).
-				Int("conflicting_start", minAppliedStart).
-				Msg("inline comment marker dropped: selection overlaps an already-placed marker")
-			continue
-		}
-		minAppliedStart = r.start
-		selection := newBody[r.start:r.end]
-		withComment := fmt.Sprintf(
-			`<ac:inline-comment-marker ac:ref="%s">%s</ac:inline-comment-marker>`,
-			stdhtml.EscapeString(r.ref),
-			selection,
+	// Nothing but space is no alignment, as RenderingConfig.validate reads it.
+	normalised, ok := rendercheck.ImageAlign(align)
+	if !ok && normalised != "" {
+		return "", fmt.Errorf(
+			`unknown image-align %q, expected one of: left, center, right`,
+			normalised,
 		)
-		newBody = newBody[:r.start] + withComment + newBody[r.end:]
 	}
 
-	return newBody, nil
-}
-
-// Cleanup closes any shared resources (such as headless Chrome sessions).
-func Cleanup() {
-	d2.Cleanup()
-	mermaid.Cleanup()
-}
-
-// hasDrifted reports whether a page has been changed by somebody other than
-// mark since mark last published it, put the way the report says it: why
-// --no-overwrite leaves the page alone, naming the version mark wrote, or ""
-// when it has not drifted. Shared by a real run and the --changes-only
-// preview, so the two cannot disagree about either.
-//
-// The comparison is against the version number rather than the page's content:
-// Confluence rewrites storage markup on save often enough that comparing bodies
-// would report a difference on pages nobody had touched.
-//
-// An entry with no recorded version cannot answer the question -- it was
-// written before versions were tracked, or by a run without --no-overwrite --
-// and a page is given the benefit of the doubt rather than frozen.
-//
-// A page this run has already moved on Server or Data Center is compared as it
-// was before the move. The move is an update there, so it lands a version
-// before this check is reached; that version is mark's, and taking it for an
-// edit left every moved page unpublished and reported on every run after. An
-// edit made before the move still shows, since the version the move started
-// from is then not the one recorded either.
-//
-// A source file that moved is compared against the entry of the path it moved
-// from, for the one run on which its own path has none.
-func hasDrifted(
-	api *confluence.API,
-	tracker *manifest.Store,
-	spaceKey, file string,
-	target *confluence.PageInfo,
-) (string, error) {
-	entry, ok, err := tracker.Lookup(spaceKey, file)
-	if err != nil {
-		return "", fmt.Errorf("unable to look up page mapping for %q: %w", file, err)
-	}
-
-	// A document moved with its title unchanged is found by that title, and
-	// its new path has no entry yet: the baseline is still in the one it moved
-	// from, which Record only carries across after this. Asking the new path
-	// alone read that as a page with no baseline, and the very run that moved
-	// the file overwrote an edit --no-overwrite exists to keep.
-	if !ok {
-		entry, ok, err = tracker.LookupMoved(spaceKey, file, target.ID)
-		if err != nil {
-			return "", fmt.Errorf("unable to look up page mapping for %q: %w", file, err)
-		}
-	}
-
-	if !ok || entry.Version == 0 || entry.PageID != target.ID {
-		return "", nil
-	}
-
-	current := target.Version.Number
-	if before, moved := api.ReparentedFrom(target.ID, current); moved {
-		current = before
-	}
-
-	if current == entry.Version {
-		return "", nil
-	}
-
-	return fmt.Sprintf(
-		"edited in Confluence since mark published it (version %d, mark wrote %d)",
-		target.Version.Number, entry.Version,
-	), nil
-}
-
-// reportBrokenLinks says what failed a link check, and decides whether it ends
-// the file.
-//
-// Every one is named, not just the first: a page with six broken links should
-// take one run to find out, not six. Whether that is fatal is the caller's
-// choice, because adopting --check-links on a repository that has been
-// publishing for years wants to see the list before the build starts failing
-// over it.
-func reportBrokenLinks(broken []string, file string, warnOnly bool) error {
-	if len(broken) == 0 {
-		return nil
-	}
-
-	if warnOnly {
-		for _, item := range broken {
-			log.Warn().Msgf("%s: %s", file, item)
-		}
-
-		return nil
-	}
-
-	return unresolvedLinks(broken)
-}
-
-// unresolvedLinks is the error a failed link check ends with, or nil when
-// every link resolved. One wording for all of them: a file's broken links, the
-// ac: links a run left unresolved, and the ones ProcessFile did, which used to
-// be the bare list with no count and no sentence in front of it.
-func unresolvedLinks(links []string) error {
-	if len(links) == 0 {
-		return nil
-	}
-
-	return fmt.Errorf("%s:\n  %s", pluraliseLinks(len(links)), strings.Join(links, "\n  "))
+	return normalised, nil
 }
 
 // includeSearchDirs reports the directories of the files a document includes.
@@ -2649,7 +3396,10 @@ func unresolvedLinks(links []string) error {
 // inside a fragment, and the fragment's neighbours are what such a link names.
 // Duplicates are dropped so that a document including several files from one
 // directory does not have it looked in repeatedly.
-func includeSearchDirs(base, includePath string, markdown []byte) []string {
+//
+// A directory under the include path is named as root names it: for a
+// document in an fs.FS, absolute, so that root reads it from disk.
+func includeSearchDirs(base string, root attachment.Root, markdown []byte) []string {
 	var dirs []string
 	seen := map[string]bool{}
 
@@ -2666,22 +3416,43 @@ func includeSearchDirs(base, includePath string, markdown []byte) []string {
 
 		// The same fallback LoadTemplate uses when the file is not beside the
 		// document, so a link inside a shared fragment resolves the same way
-		// the fragment itself was found.
-		if includePath != "" {
-			add(filepath.Dir(filepath.Join(includePath, target)))
+		// the fragment itself was found. On disk spelled like base, absolute
+		// or relative, so that a file found there is recognised as the run's.
+		if name, ok := root.IncludeName(target); ok {
+			dir := filepath.Dir(name)
+			if root.FS() == nil {
+				dir = spelledLike(dir, base)
+			}
+			add(dir)
 		}
 	}
 
 	return dirs
 }
 
-// pluraliseLinks names a count of links in a sentence that reads.
-func pluraliseLinks(n int) string {
-	if n == 1 {
-		return "1 link does not resolve"
+// spelledLike writes path the way like is written: absolute, or relative to
+// the working directory. A path it cannot rewrite is returned as it is.
+func spelledLike(path, like string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return path
 	}
 
-	return fmt.Sprintf("%d links do not resolve", n)
+	if filepath.IsAbs(like) {
+		return absolute
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+
+	relative, err := filepath.Rel(cwd, absolute)
+	if err != nil {
+		return path
+	}
+
+	return relative
 }
 
 func spaceOf(meta *metadata.Meta) string {
@@ -2700,299 +3471,73 @@ func titleOf(meta *metadata.Meta) string {
 	return meta.Title
 }
 
-// handleOrphans deals with the pages whose source files were not seen.
-//
-// Reporting, acting and forgetting are one thing because they have to agree
-// about which pages are being talked about. When they were separate, a scope
-// narrowed what was archived or deleted while leaving reporting to name
-// everything and forgetting to drop everything -- so a page deliberately put
-// out of scope was announced and then lost track of anyway.
-//
-// A page outside the scope is not mark's business on this run: not reported,
-// not touched, and still remembered, so that a later run with a wider scope
-// still knows about it.
-func handleOrphans(
-	tracker *manifest.Store,
-	api *confluence.API,
-	config Config,
-	action string,
-	hadErrors bool,
-	results *report.Report,
-) error {
-	for _, space := range tracker.Spaces() {
-		orphans := tracker.OrphanEntries(space)
-		if len(orphans) == 0 {
-			continue
-		}
-
-		if hadErrors {
-			// Some files did not process, which is indistinguishable from those
-			// files being gone. Saying anything now would be actively
-			// misleading, and acting on it worse.
-			log.Debug().Msgf(
-				"space %q has %d unpublished tracked pages, not reported because this run had errors",
-				space, len(orphans),
-			)
-
-			continue
-		}
-
-		scopeID, err := page.ResolveScope(api, space, config.OrphanUnder)
-		if err != nil {
-			return err
-		}
-
-		candidates := make([]page.Orphan, 0, len(orphans))
-		for _, orphan := range orphans {
-			candidate := page.Orphan{
-				Path:   orphan.Path,
-				PageID: orphan.Entry.PageID,
-				Title:  orphan.Entry.Title,
-			}
-
-			inScope, err := page.InScope(api, scopeID, candidate)
-			if err != nil {
-				return err
-			}
-
-			if inScope {
-				candidates = append(candidates, candidate)
-			}
-		}
-
-		if len(candidates) == 0 {
-			continue
-		}
-
-		paths := make([]string, 0, len(candidates))
-		byPath := make(map[string]page.Orphan, len(candidates))
-		for _, candidate := range candidates {
-			paths = append(paths, candidate.Path)
-			byPath[candidate.Path] = candidate
-		}
-
-		log.Info().Msgf(
-			"space %q: %d tracked page(s) had no matching source file in this run: %s",
-			space, len(paths), strings.Join(paths, ", "),
-		)
-
-		handled := paths
-		if action != page.OnOrphanReport {
-			// A run that published nothing in a space says nothing about that
-			// space: a failed checkout and every document having been deleted
-			// look exactly alike.
-			//
-			// A second line of defence rather than the first -- a pattern
-			// matching no files stops the run well before this -- and kept
-			// because the cost of it being needed once is a space emptied by a
-			// bad checkout.
-			if tracker.Published(space) == 0 {
-				log.Warn().Msgf(
-					"space %q: nothing was published in this run, so its %d orphaned page(s) are left alone",
-					space, len(candidates),
-				)
-
-				continue
-			}
-
-			handled, err = page.HandleOrphans(api, action, candidates, config.readOnly())
-			if err != nil {
-				return err
-			}
-		}
-
-		if config.readOnly() {
-			continue
-		}
-
-		// Only what was actually dealt with is forgotten. A page left alone --
-		// holding children, or out of scope -- stays in the manifest so a later
-		// run finds it again instead of losing sight of it.
-		for _, path := range handled {
-			// Reported whatever the action, "report" included: that is the
-			// one action whose whole point is to be heard, and it used to be
-			// the one left out. The page is named from the manifest, since
-			// the file that would have named it is the thing that is gone.
-			candidate := byPath[path]
-			results.AddOrphan(report.Orphan{
-				File: path, PageID: candidate.PageID, Title: candidate.Title, Action: action,
-			})
-
-			if err := tracker.Forget(space, path); err != nil {
-				return fmt.Errorf("unable to update page manifest for %q: %w", path, err)
-			}
-		}
+// appearanceOf is the content appearance and emoji the document's metadata
+// asks of its page.
+func appearanceOf(meta *metadata.Meta) (string, string) {
+	if meta == nil {
+		return "", ""
 	}
 
-	return nil
+	return string(meta.ContentAppearance), meta.Emoji
 }
 
-// recordDirectoryPages remembers the pages standing for the directories a
-// document sits under.
-//
-// mark creates them and nothing has been keeping track of them, so the last
-// document under a directory going away used to leave its page behind with
-// nobody aware it was ever mark's doing. Recorded, it turns up as a page with
-// no source file like any other, and --on-orphan can be told what to do about
-// it.
-//
-// The ids come from the published page's own ancestors rather than from the
-// code that creates them: a document's ancestors end with exactly the pages its
-// path asked for, and reading them costs nothing extra.
-func recordDirectoryPages(
-	tracker *manifest.Store,
-	target *confluence.PageInfo,
-	hierarchy *page.Hierarchy,
-	file, space string,
-) error {
-	directories := hierarchy.Directories(file)
-	if len(directories) == 0 || len(target.Ancestors) < len(directories) {
-		return nil
-	}
-
-	// One ancestor per directory, at the end of the chain: whatever --parents
-	// put above them comes first.
-	tail := target.Ancestors[len(target.Ancestors)-len(directories):]
-
-	for i, key := range directories {
-		// A directory holding a document of its own has that document's entry
-		// for its page already, and two entries claiming one page is the thing
-		// the manifest complains about.
-		if hierarchy.HasIndex(key) {
-			continue
-		}
-
-		if err := tracker.Record(
-			space, key, tail[i].ID, tail[i].Title, directoryHash(key),
-		); err != nil {
-			return fmt.Errorf("unable to record directory page for %q: %w", key, err)
-		}
-	}
-
-	return nil
+// renderHeader renders the page header for one document, naming it by its
+// metadata where it has some and by fallbackTitle and fallbackSpace where not.
+func renderHeader(
+	ctx context.Context, pageHeader *header.Header, file string, meta *metadata.Meta, fallbackTitle, fallbackSpace string, cfg markdown.Options,
+) (string, []attachment.Attachment, error) {
+	return pageHeader.Render(ctx, file, cmp.Or(titleOf(meta), fallbackTitle), cmp.Or(spaceOf(meta), fallbackSpace), cfg)
 }
 
-// newHierarchy lays the run's files out under the root the flags name, or the
-// one the --files pattern implies.
-func newHierarchy(config Config, files []string) (*page.Hierarchy, error) {
-	root := config.ParentsFromPathRoot
-	if root == "" {
-		root = page.GlobRoot(config.Files)
+// documentConfig is the compile configuration for one document: the run's,
+// with what its metadata, link resolution and warnings add.
+func (c RenderingConfig) documentConfig(ctx context.Context, res *resources, doc *document) (markdown.Options, error) {
+	meta := doc.meta
+
+	if c.DropH1 {
+		logctx.From(ctx).Info().Msg("the leading H1 heading will be excluded from the Confluence output")
 	}
 
-	hierarchy := page.NewHierarchy(root, files, directoryTitleReader(config))
-
-	// A root given by hand that covers none of the files is a mistake, and
-	// quietly deriving no parents at all is the wrong way to find out. One it
-	// covers only partly is said once per file, since the rest of the run
-	// carries on.
-	outside := hierarchy.Outside()
-	if config.ParentsFromPathRoot != "" && len(files) > 0 && len(outside) == len(files) {
-		return nil, fmt.Errorf(
-			"--parents-from-path-root %q covers none of the files: it has to be a directory the --files pattern lies under",
-			config.ParentsFromPathRoot,
-		)
-	}
-
-	for _, file := range outside {
-		log.Warn().Msgf("%s is outside --parents-from-path-root %q; its path says nothing about its parents", file, root)
-	}
-
-	return hierarchy, nil
-}
-
-// hashDirectoryTitles appends the generated hash to the titles of the pages
-// standing for directories: the parents a document's path derives, outermost
-// first, and the directory title its own document takes, if it is one.
-//
-// Each is hashed as AppendGeneratedHash would hash a document there: over the
-// --parents prefix, the hashed directories above it, the space and its title.
-// That is what a directory's own document comes to when it declares no parents
-// of its own, so its title is the one its children look for. One that does
-// declare them is still the directory's page, and is titled by its path rather
-// than by where the header moves it, or its children would lose it.
-func hashDirectoryTitles(prefix []string, space string, derived []string, title string) ([]string, string) {
-	var chain []string
-	// ExtractMeta ignores a --parents whose first entry is empty.
-	if len(prefix) > 0 && prefix[0] != "" {
-		chain = slices.Clone(prefix)
-	}
-
-	hashed := make([]string, 0, len(derived))
-	for _, parent := range derived {
-		parent = metadata.GeneratedHashTitle(chain, space, parent)
-		hashed = append(hashed, parent)
-		chain = append(chain, parent)
-	}
-
-	if title != "" {
-		title = metadata.GeneratedHashTitle(chain, space, title)
-	}
-
-	return hashed, title
-}
-
-// directoryHash gives a directory entry a fingerprint of its own.
-//
-// A directory has no content to fingerprint, and an entry sharing a hash with a
-// document could be mistaken for that document under a previous name.
-func directoryHash(key string) string {
-	return sha1Hash("mark:directory:" + key)
-}
-
-// directoryTitleReader works out what a directory's page should be called.
-//
-// A directory's own document says so first, in the same order publishing would
-// read it: a Title header or front matter, then a leading heading when
-// --title-from-h1 asked for that. A .pages file beside the documents says so
-// for a directory that has no document of its own. Failing both, the directory
-// is named after itself.
-//
-// The filename is deliberately not consulted. It is "README" in every directory
-// that has one, which is a name for a file rather than for a page.
-func directoryTitleReader(config Config) page.TitleResolver {
-	return func(directory, indexFile string) (string, error) {
-		if indexFile != "" {
-			_, source, err := readSource(indexFile)
-			if err != nil {
-				return "", err
-			}
-
-			meta, _, err := metadata.ExtractMeta(
-				source, "", config.TitleFromH1, false, indexFile, nil, false, "",
-				slices.Contains(config.Features, "frontmatter"),
-			)
-			if err != nil {
-				return "", fmt.Errorf("unable to read the title of %q: %w", indexFile, err)
-			}
-
-			if meta != nil && meta.Title != "" {
-				return meta.Title, nil
-			}
-		}
-
-		return directoryTitleFromPagesFile(directory)
-	}
-}
-
-// directoryTitleFromPagesFile reads a .pages file, the convention MkDocs and
-// others already use for naming a directory.
-func directoryTitleFromPagesFile(directory string) (string, error) {
-	source, err := os.ReadFile(filepath.Join(directory, ".pages"))
-	if errors.Is(err, fs.ErrNotExist) {
-		// Absence is the ordinary case.
-		return "", nil
-	}
+	imageAlign, err := getImageAlign(c.ImageAlign, meta)
 	if err != nil {
-		return "", fmt.Errorf("unable to read %s: %w", filepath.Join(directory, ".pages"), err)
+		return markdown.Options{}, fmt.Errorf("unable to determine image-align: %w", err)
 	}
 
-	var pages struct {
-		Title string `yaml:"title"`
-	}
-	if err := yaml.Unmarshal(source, &pages); err != nil {
-		return "", fmt.Errorf("unable to parse %s: %w", filepath.Join(directory, ".pages"), err)
-	}
+	cfg := c.markdownOptions(res)
+	cfg.DropH1 = c.DropH1
+	cfg.ImageAlign = imageAlign
+	cfg.ResolveLink = linksUnder(ctx, doc.resolver)
+	cfg.Publishes = doc.publishes
+	cfg.Warnings = doc.warnings
+	cfg.Root = doc.root
 
-	return strings.TrimSpace(pages.Title), nil
+	return cfg, nil
+}
+
+// markdownOptions is the compile configuration the run's flags give every
+// document, drawing in the run's browsers; the per-document fields are left
+// for the caller to fill in.
+func (c RenderingConfig) markdownOptions(res *resources) markdown.Options {
+	// RenderingConfig.validate has refused a value that is no alignment.
+	imageAlign, _ := getImageAlign(c.ImageAlign, nil)
+
+	return markdown.Options{
+		Browser:          res.browser,
+		Mermaid:          res.mermaid,
+		ImageAlign:       imageAlign,
+		ImageMaxWidth:    c.ImageMaxWidth,
+		MermaidScale:     c.MermaidScale,
+		MermaidOutput:    c.MermaidOutput,
+		MermaidBundle:    c.MermaidBundle,
+		D2Output:         c.D2Output,
+		D2Scale:          c.D2Scale,
+		D2BundleRemote:   c.D2BundleRemote,
+		D2Layout:         c.D2Layout,
+		MathOutput:       c.MathOutput,
+		MathScale:        c.MathScale,
+		StripLinebreaks:  c.StripLinebreaks,
+		Features:         c.Features,
+		AttachReferenced: c.AttachReferenced,
+		IncludePath:      c.IncludePath,
+	}
 }

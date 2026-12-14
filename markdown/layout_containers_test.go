@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +19,7 @@ import (
 // output with an error naming XML and never the directive -- leaving the author
 // nothing to go on.
 func TestLayoutDirectiveInsideAContainerIsLeftAlone(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	for name, document := range map[string]string{
@@ -29,7 +29,7 @@ func TestLayoutDirectiveInsideAContainerIsLeftAlone(t *testing.T) {
 		"paragraph":  "text <!-- ac:layout-cell --> more text\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, _, err := CompileMarkdown([]byte(document), std, "test.md", types.MarkConfig{})
+			out, _, err := CompileMarkdown(t.Context(), []byte(document), std, "test.md", Options{})
 			require.NoError(t, err)
 
 			assert.NotContains(t, out, "<ac:layout-cell>",
@@ -43,7 +43,7 @@ func TestLayoutDirectiveInsideAContainerIsLeftAlone(t *testing.T) {
 // TestLayoutDirectiveAtDocumentLevelStillConverts is the boundary: the whole
 // point of the directives is the layout they build, and that is unaffected.
 func TestLayoutDirectiveAtDocumentLevelStillConverts(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	document := "<!-- ac:layout -->\n" +
@@ -53,7 +53,7 @@ func TestLayoutDirectiveAtDocumentLevelStillConverts(t *testing.T) {
 		"<!-- ac:layout-section end -->\n" +
 		"<!-- ac:layout end -->\n"
 
-	out, _, err := CompileMarkdown([]byte(document), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(document), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, out, "<ac:layout>")

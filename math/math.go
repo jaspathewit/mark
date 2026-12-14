@@ -1,39 +1,29 @@
-// Package math renders LaTeX formulas to SVG images that Confluence can show.
+// Package math renders LaTeX formulas to images that Confluence can show:
+// PNG unless SVG is asked for.
 //
 // Confluence has no math of its own, and the usual answer for Markdown tools --
 // KaTeX or MathJax HTML -- does not survive the trip. That markup is a pile of
 // positioned <span>s whose layout lives entirely in a stylesheet the page never
 // loads, published alongside a MathML twin and the LaTeX source, so a reader
-// sees the formula spelled out three times and laid out none of them. An SVG
-// carries its own geometry and its glyphs as outlines: it needs no stylesheet,
-// no fonts, and no plugin on the instance.
+// sees the formula spelled out three times and laid out none of them. So
+// MathJax draws it as SVG, which carries its own geometry and its glyphs as
+// outlines: it needs no stylesheet, no fonts, and no plugin on the instance.
 package math
 
 import (
+	"context"
 	"fmt"
 	"html"
-	gomath "math"
 	"regexp"
 	"strconv"
 	"strings"
 
 	mathjax "github.com/d2lang/mathjax-go"
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/chrome"
-)
-
-// The two shapes a formula can be published as.
-//
-// PNG is the default: it is what Confluence certainly displays, and it is what
-// the diagram renderers have always produced, so a page full of formulas
-// behaves like a page full of diagrams. Rasterising costs a browser, which is
-// no new dependency -- mermaid is on by default and needs the same one.
-//
-// SVG is the better picture where an instance displays it: vector, sharp at any
-// zoom, a few kilobytes, and rendered without a browser at all.
-const (
-	FormatSVG = "svg"
-	FormatPNG = "png"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/chrome"
+	"github.com/kovetskiy/mark/v17/diagram"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/internal/rendercheck"
 )
 
 // pixelsPerEx converts the ex units MathJax sizes its output in into the pixels
@@ -61,46 +51,68 @@ var svgError = regexp.MustCompile(`data-mjx-error="([^"]*)"`)
 // beside the text it sits in.
 const defaultScale = 2.0
 
+// Options say how Process renders a formula.
+type Options struct {
+	// Display selects the same distinction TeX makes: an inline formula is
+	// set compactly, a display one is given room.
+	Display bool
+
+	// Output is imageformat.PNG, the default when empty, or imageformat.SVG.
+	// PNG is what every instance displays; SVG is sharp at any zoom and needs
+	// no browser.
+	Output imageformat.Format
+
+	// Scale multiplies a PNG's pixels; zero is the default.
+	Scale float64
+
+	// Browser rasterises a PNG. An SVG needs none, and it may then be nil.
+	Browser *chrome.Browser
+}
+
 // Process renders one formula and returns it as an attachment.
 //
 // The name is derived from the formula rather than given by the author: math
 // has no equivalent of a diagram's title, and two identical formulas on a page
-// should be one attachment. display selects the same distinction TeX makes --
-// an inline formula is set compactly, a display one is given room.
-func Process(tex string, display bool, format string, scale float64) (attachment.Attachment, error) {
+// should be one attachment.
+//
+// A formula that fails is a *diagram.Error, titled with its source since a
+// formula has no title.
+func Process(ctx context.Context, tex string, options Options) (attachment.Attachment, error) {
+	browser, display, format, scale := options.Browser, options.Display, options.Output, options.Scale
+
 	switch format {
 	case "":
-		format = FormatPNG
-	case FormatSVG, FormatPNG:
+		format = imageformat.PNG
+	case imageformat.SVG, imageformat.PNG:
 	default:
-		return attachment.Attachment{}, fmt.Errorf("unknown math format %q, expected %q or %q", format, FormatSVG, FormatPNG)
+		return attachment.Attachment{}, fmt.Errorf("unknown math output %q, expected %q or %q", format, imageformat.SVG, imageformat.PNG)
 	}
 
-	// Zero is a caller that never set the scale, and gets the default. Anything
-	// else that is not a finite number above zero is refused rather than
-	// quietly replaced: NaN fails every comparison, so "<= 0" let it through to
-	// the screenshot, and a negative scale is a mistake nobody means as "2".
-	switch {
-	case scale == 0:
-		scale = defaultScale
-	case !(scale > 0) || gomath.IsInf(scale, 0):
-		return attachment.Attachment{}, fmt.Errorf(
-			"invalid math scale %v: expected a finite number greater than 0, or 0 for the default", scale,
-		)
+	scale, err := rendercheck.ScaleOrDefault("math", scale, defaultScale)
+	if err != nil {
+		return attachment.Attachment{}, err
+	}
+
+	// After the settings, which are the caller's to get right rather than the
+	// formula's, and before the formula is typeset.
+	if format == imageformat.PNG && browser == nil {
+		return attachment.Attachment{}, diagram.Wrap(ctx, diagram.Math, tex, diagram.KindEngine, chrome.ErrNoBrowser)
 	}
 
 	svg, err := mathjax.RenderWithOptions(tex, displayOptions(display))
 	if err != nil {
-		return attachment.Attachment{}, fmt.Errorf("unable to render formula %q: %w", tex, err)
+		return attachment.Attachment{}, diagram.Wrap(ctx, diagram.Math, tex, diagram.KindInvalid,
+			fmt.Errorf("unable to render formula %q: %w", tex, err))
 	}
 
 	if message := svgError.FindStringSubmatch(svg); message != nil {
-		return attachment.Attachment{}, fmt.Errorf("unable to render formula %q: %s", tex, html.UnescapeString(message[1]))
+		return attachment.Attachment{}, diagram.Wrap(ctx, diagram.Math, tex, diagram.KindInvalid,
+			fmt.Errorf("unable to render formula %q: %s", tex, html.UnescapeString(message[1])))
 	}
 
 	width, height, err := sizeInPixels(svg)
 	if err != nil {
-		return attachment.Attachment{}, err
+		return attachment.Attachment{}, diagram.Wrap(ctx, diagram.Math, tex, diagram.KindEngine, err)
 	}
 
 	// Everything that changes the bytes has to change the name, or a document
@@ -108,7 +120,7 @@ func Process(tex string, display bool, format string, scale float64) (attachment
 	// part of it because the same formula set both ways is two images; scale is
 	// only part of it for a PNG, since an SVG is the same file at any scale.
 	seed := fmt.Sprintf("%s:%v:%s", format, display, tex)
-	if format == FormatPNG {
+	if format == imageformat.PNG {
 		seed = fmt.Sprintf("%s:%v:%v:%s", format, display, scale, tex)
 	}
 
@@ -120,16 +132,22 @@ func Process(tex string, display bool, format string, scale float64) (attachment
 	name := "math-" + checksum[:12]
 
 	contents := []byte(svg)
-	if format == FormatPNG {
-		contents, err = rasterise(svg, width, height, scale)
+	if format == imageformat.PNG {
+		contents, err = rasterise(ctx, browser, svg, width, height, scale)
 		if err != nil {
-			return attachment.Attachment{}, fmt.Errorf("unable to rasterise formula %q: %w", tex, err)
+			kind, ok := chrome.FailureKind(err)
+			if !ok {
+				kind = diagram.KindEngine
+			}
+
+			return attachment.Attachment{}, diagram.Wrap(ctx, diagram.Math, tex, kind,
+				fmt.Errorf("unable to rasterise formula %q: %w", tex, err))
 		}
 	}
 
 	return attachment.Attachment{
 		Name:      name,
-		Filename:  name + "." + format,
+		Filename:  name + "." + string(format),
 		FileBytes: contents,
 		// Addressed by the formula rather than by the rendered bytes, so that a
 		// later mathjax-go release changing its output by a hair does not
@@ -192,10 +210,10 @@ func sizeInPixels(svg string) (width, height string, err error) {
 // the formula asked for, with more pixels in it for a display that can use
 // them. A formula is small enough that a 1:1 rasterisation looks ragged beside
 // the text it sits in.
-func rasterise(svg, width, height string, scale float64) ([]byte, error) {
+func rasterise(ctx context.Context, browser *chrome.Browser, svg, width, height string, scale float64) ([]byte, error) {
 	sized := svgSize.ReplaceAllString(svg, "${1}"+width+"${3}"+height+"${5}")
 
-	png, _, _, err := chrome.PNGFromSVG([]byte(sized), `document.querySelector("svg")`, scale)
+	png, _, _, err := browser.PNGFromSVG(ctx, []byte(sized), `document.querySelector("svg")`, scale)
 	if err != nil {
 		return nil, err
 	}

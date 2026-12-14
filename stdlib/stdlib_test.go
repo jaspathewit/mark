@@ -1,9 +1,12 @@
 package stdlib
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/kovetskiy/mark/v17/confluence"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -12,7 +15,8 @@ import (
 // parse, which New reports as an error rather than a panic and which no other
 // test in the repository would catch.
 func TestNewParsesAllTemplates(t *testing.T) {
-	lib, err := New(nil)
+	ctx := t.Context()
+	lib, err := New(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, lib)
 	require.NotNil(t, lib.Templates)
@@ -38,7 +42,8 @@ func TestNewParsesAllTemplates(t *testing.T) {
 // able to close the ac:parameter attribute, and a CDATA end marker in the body
 // must be split across two sections.
 func TestTemplatesEscapeInterpolatedValues(t *testing.T) {
-	lib, err := New(nil)
+	ctx := t.Context()
+	lib, err := New(ctx, nil)
 	require.NoError(t, err)
 
 	var out strings.Builder
@@ -74,7 +79,8 @@ func TestTemplatesEscapeInterpolatedValues(t *testing.T) {
 // regardless of what the document asked for -- and gained an id it never asked
 // for.
 func TestIframeScrollingIsNamedScrolling(t *testing.T) {
-	lib, err := New(nil)
+	ctx := t.Context()
+	lib, err := New(ctx, nil)
 	require.NoError(t, err)
 
 	var out strings.Builder
@@ -95,7 +101,8 @@ func TestIframeScrollingIsNamedScrolling(t *testing.T) {
 // did, put any markup in it on the page as literal text. The width is a plain
 // parameter and stays escaped.
 func TestColumnBodyIsRichText(t *testing.T) {
-	lib, err := New(nil)
+	ctx := t.Context()
+	lib, err := New(ctx, nil)
 	require.NoError(t, err)
 
 	var out strings.Builder
@@ -117,7 +124,8 @@ func TestColumnBodyIsRichText(t *testing.T) {
 // A control character has no escape in XML, so xmlesc and cdata replace it:
 // an ANSI colour code in a code block made the page unpublishable.
 func TestTemplatesReplaceIllegalXMLCharacters(t *testing.T) {
-	lib, err := New(nil)
+	ctx := t.Context()
+	lib, err := New(ctx, nil)
 	require.NoError(t, err)
 
 	var out strings.Builder
@@ -143,6 +151,9 @@ func TestTemplatesReplaceIllegalXMLCharacters(t *testing.T) {
 	assert.Contains(t, rendered, "�[31mred�[0m� ]]><![CDATA[]]]]><![CDATA[> \U0001F600")
 
 	assert.Equal(t, "a_b�.png", mustExec(t, lib, `{{ convertAttachment "a/b\x00.png" }}`))
+	assert.Equal(t, "a_b.png", mustExec(t, lib, `{{ convertAttachment "./a//b.png" }}`))
+	// A diagram's name is flattened from its title before it gets here.
+	assert.Equal(t, "Q1_._Q2.png", mustExec(t, lib, `{{ convertAttachment "Q1_._Q2.png" }}`))
 }
 
 func mustExec(t *testing.T, lib *Lib, text string) string {
@@ -183,9 +194,63 @@ func TestReplaceIllegalXMLChars(t *testing.T) {
 // New once per processed file, so this is the per-file floor for template
 // parsing.
 func BenchmarkNew(b *testing.B) {
+	ctx := b.Context()
 	for b.Loop() {
-		if _, err := New(nil); err != nil {
+		if _, err := New(ctx, nil); err != nil {
 			b.Fatal(err)
 		}
 	}
+}
+
+type fakeUsers map[string]*confluence.User
+
+func (f fakeUsers) LookupUser(_ context.Context, name string) (*confluence.User, error) {
+	u, ok := f[name]
+	if !ok {
+		return nil, errors.New("user not found")
+	}
+	return u, nil
+}
+
+// TestUserTemplatesUseLookup drives the "user" template func through a
+// UserLookup that is not the Confluence client.
+func TestUserTemplatesUseLookup(t *testing.T) {
+	lib, err := New(t.Context(), fakeUsers{
+		"cloud": {AccountID: `a"1`, DisplayName: "Ada"},
+		"dc":    {UserKey: "k1"},
+		"ghost": nil,
+	})
+	require.NoError(t, err)
+
+	render := func(tpl, name string) string {
+		var out strings.Builder
+		require.NoError(t, lib.Templates.ExecuteTemplate(&out, tpl, struct{ Name string }{name}))
+		return out.String()
+	}
+
+	assert.Equal(t, `<ac:link><ri:user ri:account-id="a&#34;1" /></ac:link>`, render("ac:link:user", "cloud"))
+	assert.Equal(t, `<ac:link><ri:user ri:userkey="k1" /></ac:link>`, render("ac:link:user", "dc"))
+	assert.Equal(t, `nobody`, render("ac:link:user", "nobody"))
+	assert.Equal(t, `ghost`, render("ac:link:user", "ghost"), "a nil user is nobody")
+	assert.Contains(t, render("ac:profile", "dc"), `<ri:user ri:userkey="k1" />`)
+	assert.Empty(t, render("ac:profile", "nobody"))
+
+	// A template of the user's own reads the user as the lookup returned it.
+	custom, err := lib.Templates.New("custom").Parse(`{{ with user .Name }}{{ .DisplayName }}{{ end }}`)
+	require.NoError(t, err)
+	var out strings.Builder
+	require.NoError(t, custom.Execute(&out, struct{ Name string }{"cloud"}))
+	assert.Equal(t, "Ada", out.String())
+}
+
+// TestNilConfluenceAPIIsNoLookup: a nil *confluence.API in the interface must
+// behave as no lookup at all rather than panic.
+func TestNilConfluenceAPIIsNoLookup(t *testing.T) {
+	var api *confluence.API
+	lib, err := New(t.Context(), api)
+	require.NoError(t, err)
+
+	var out strings.Builder
+	require.NoError(t, lib.Templates.ExecuteTemplate(&out, "ac:link:user", struct{ Name string }{"x"}))
+	assert.Equal(t, "x", out.String())
 }

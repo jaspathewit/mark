@@ -1,14 +1,14 @@
-package mark_test
+package markdown_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	mark "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,11 +21,11 @@ func compileWithTemplate(t *testing.T, name, template, document string) string {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(template), 0o600))
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := mark.CompileMarkdown([]byte(document), lib, "testdata/x.md",
-		types.MarkConfig{MermaidScale: 1, D2Scale: 1, IncludePath: dir})
+	out, _, err := markdown.CompileMarkdown(t.Context(), []byte(document), lib, "testdata/x.md",
+		markdown.Options{MermaidScale: 1, D2Scale: 1, IncludePath: dir})
 	require.NoError(t, err)
 
 	return out
@@ -73,13 +73,13 @@ func TestParameterHoldingAStringIsUntouched(t *testing.T) {
 // be read as Markdown blocks; a body ending in a list would otherwise swallow
 // the closing tags.
 func TestBodyWhitespaceIsPreserved(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := mark.CompileMarkdown([]byte(
+	out, _, err := markdown.CompileMarkdown(t.Context(), []byte(
 		"<!-- Macro: :m:\n     Template: ac:box\n     Name: info\n"+
 			"     Body: \"- one\\n- two\" -->\n\n:m:\n"),
-		lib, "testdata/x.md", types.MarkConfig{MermaidScale: 1, D2Scale: 1})
+		lib, "testdata/x.md", markdown.Options{MermaidScale: 1, D2Scale: 1})
 	require.NoError(t, err)
 
 	assert.Contains(t, out, "<li>one</li>", "the body must still be read as Markdown")
@@ -90,12 +90,13 @@ func TestBodyWhitespaceIsPreserved(t *testing.T) {
 // TestBuiltinTemplateStillMatches: the built-in was already tight, being joined
 // with nothing between its lines, and must stay that way.
 func TestBuiltinTemplateStillMatches(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := mark.CompileMarkdown(
+	out, _, err := markdown.CompileMarkdown(
+		t.Context(),
 		[]byte("<!-- Include: ac:view-file\n     Name: diagram.drawio -->\n"),
-		lib, "testdata/x.md", types.MarkConfig{MermaidScale: 1, D2Scale: 1})
+		lib, "testdata/x.md", markdown.Options{MermaidScale: 1, D2Scale: 1})
 	require.NoError(t, err)
 
 	assert.Contains(t, out,

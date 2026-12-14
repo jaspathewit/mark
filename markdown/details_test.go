@@ -1,11 +1,11 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,13 +59,13 @@ func TestConvertDetailsToExpand(t *testing.T) {
 		},
 	}
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, _, err := CompileMarkdown([]byte(tt.input), lib, "testdata/test.md", cfg)
+			actual, _, err := CompileMarkdown(t.Context(), []byte(tt.input), lib, "testdata/test.md", cfg)
 			assert.NoError(t, err)
 
 			// Normalize spaces/newlines to make assertions robust
@@ -77,13 +77,13 @@ func TestConvertDetailsToExpand(t *testing.T) {
 }
 
 func TestDetailsWithFencedCodeBlock(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	markdown := []byte("```xml\n<![CDATA[hello world]]>\n```\n\n<details>\n<summary>Details</summary>\n<p>Some content</p>\n</details>")
 
-	actual, _, err := CompileMarkdown(markdown, lib, "testdata/test.md", cfg)
+	actual, _, err := CompileMarkdown(t.Context(), markdown, lib, "testdata/test.md", cfg)
 	assert.NoError(t, err)
 	assert.Contains(t, actual, "<![CDATA[hello world]]>")
 	assert.NotContains(t, actual, "<!--[CDATA[")
@@ -93,9 +93,9 @@ func TestDetailsWithFencedCodeBlock(t *testing.T) {
 // tag literally. `<details>` inside backticks is content, not markup; the
 // transformer used to consume it and silently emit an empty <code></code>.
 func TestDetailsInCodeSpanIsNotConverted(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	tests := []string{
 		"`<details>` maps to the native expand macro.\n",
@@ -104,7 +104,7 @@ func TestDetailsInCodeSpanIsNotConverted(t *testing.T) {
 	}
 
 	for _, input := range tests {
-		actual, _, err := CompileMarkdown([]byte(input), lib, "testdata/test.md", cfg)
+		actual, _, err := CompileMarkdown(t.Context(), []byte(input), lib, "testdata/test.md", cfg)
 		assert.NoError(t, err)
 		assert.Contains(t, actual, "&lt;details&gt;", "literal tag should survive inside a code span")
 		assert.NotContains(t, actual, "<code></code>", "code span content was swallowed")
@@ -119,9 +119,9 @@ func TestDetailsInCodeSpanIsNotConverted(t *testing.T) {
 // literal </details> that Confluence rejects with
 // "Error parsing xhtml: Unexpected close tag </details>".
 func TestDetailsWithBlankLines(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	tests := []struct {
 		name  string
@@ -143,7 +143,7 @@ func TestDetailsWithBlankLines(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, _, err := CompileMarkdown([]byte(tt.input), lib, "testdata/test.md", cfg)
+			actual, _, err := CompileMarkdown(t.Context(), []byte(tt.input), lib, "testdata/test.md", cfg)
 			assert.NoError(t, err)
 
 			assert.NotContains(t, actual, "<details", "raw <details> tag leaked into output")
@@ -163,13 +163,13 @@ func TestDetailsWithBlankLines(t *testing.T) {
 // Markdown semantics: the body stays a separate AST node, so inline markup in
 // it must still be converted rather than passed through literally.
 func TestDetailsBodyMarkdownIsRendered(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	markdown := []byte("<details>\n<summary>S</summary>\n\nBody with **bold** text.\n\n</details>\n")
 
-	actual, _, err := CompileMarkdown(markdown, lib, "testdata/test.md", cfg)
+	actual, _, err := CompileMarkdown(t.Context(), markdown, lib, "testdata/test.md", cfg)
 	assert.NoError(t, err)
 	assert.Contains(t, actual, "<strong>bold</strong>")
 	assert.NotContains(t, actual, "**bold**")
@@ -180,9 +180,9 @@ func TestDetailsBodyMarkdownIsRendered(t *testing.T) {
 // whole page otherwise -- and a closing tag with nothing open must not be
 // turned into a macro end.
 func TestDetailsMalformedStaysBalanced(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	tests := []struct {
 		name  string
@@ -196,7 +196,7 @@ func TestDetailsMalformedStaysBalanced(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, _, err := CompileMarkdown([]byte(tt.input), lib, "testdata/test.md", cfg)
+			actual, _, err := CompileMarkdown(t.Context(), []byte(tt.input), lib, "testdata/test.md", cfg)
 			assert.NoError(t, err)
 			assert.Equal(t,
 				strings.Count(actual, "<ac:rich-text-body>"),
@@ -213,13 +213,13 @@ func TestDetailsMalformedStaysBalanced(t *testing.T) {
 // TestDetailsInFencedCodeBlockIsLiteral ensures a documented example inside a
 // fenced code block is never converted into a macro.
 func TestDetailsInFencedCodeBlockIsLiteral(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
-	cfg := types.MarkConfig{}
+	cfg := Options{}
 
 	markdown := []byte("```html\n<details>\n<summary>S</summary>\n</details>\n```\n")
 
-	actual, _, err := CompileMarkdown(markdown, lib, "testdata/test.md", cfg)
+	actual, _, err := CompileMarkdown(t.Context(), markdown, lib, "testdata/test.md", cfg)
 	assert.NoError(t, err)
 	assert.Contains(t, actual, "<details>")
 	assert.NotContains(t, actual, `ac:name="expand"`)
@@ -234,7 +234,7 @@ func TestDetailsInFencedCodeBlockIsLiteral(t *testing.T) {
 // A code sample is the one thing that must reach the page as written, and this
 // rewrote it and then failed the publish for it.
 func TestCDATAInsideDetailsSurvivesUnaltered(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	sample := "<![CDATA[if a > b then <br> done]]>"
@@ -242,7 +242,7 @@ func TestCDATAInsideDetailsSurvivesUnaltered(t *testing.T) {
 		`<ac:structured-macro ac:name="code"><ac:plain-text-body>` + sample +
 		"</ac:plain-text-body></ac:structured-macro>\n</details>\n"
 
-	actual, _, err := CompileMarkdown([]byte(input), lib, "testdata/test.md", types.MarkConfig{})
+	actual, _, err := CompileMarkdown(t.Context(), []byte(input), lib, "testdata/test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, actual, sample, "the sample reaches the page as written")
@@ -256,7 +256,7 @@ func TestCDATAInsideDetailsSurvivesUnaltered(t *testing.T) {
 // TestCDATAWithoutAngleBracketStillWorks is the case that happened to survive
 // before, kept so the fix is not mistaken for the whole of the behaviour.
 func TestCDATAWithoutAngleBracketStillWorks(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	sample := "<![CDATA[plain sample]]>"
@@ -264,7 +264,7 @@ func TestCDATAWithoutAngleBracketStillWorks(t *testing.T) {
 		`<ac:structured-macro ac:name="code"><ac:plain-text-body>` + sample +
 		"</ac:plain-text-body></ac:structured-macro>\n</details>\n"
 
-	actual, _, err := CompileMarkdown([]byte(input), lib, "testdata/test.md", types.MarkConfig{})
+	actual, _, err := CompileMarkdown(t.Context(), []byte(input), lib, "testdata/test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, actual, sample)

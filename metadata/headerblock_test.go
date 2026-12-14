@@ -7,11 +7,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// extract runs ExtractMeta the way ProcessFile does, with every optional
+// extract runs ExtractMeta the way publishing does, with every optional
 // behaviour off, so that a test says only what the headers said.
 func extract(t *testing.T, document string) (*Meta, string, error) {
 	t.Helper()
-	meta, body, err := ExtractMeta([]byte(document), "", false, false, "", nil, false, "", false)
+	meta, body, err := ExtractMeta([]byte(document), ExtractOptions{})
 	if err != nil {
 		return nil, "", err
 	}
@@ -19,11 +19,10 @@ func extract(t *testing.T, document string) (*Meta, string, error) {
 	return meta, string(body), nil
 }
 
-// TestHeadersSurviveBlankLines pins the class of bug where a document that
-// groups its headers loses every one below the first gap. Each comment is its
-// own HTML block and the run used to end at the first byte that was not the
-// previous block's last, so a blank line meant the Label was neither applied
-// nor removed: it did nothing and was published as page text.
+// TestHeadersSurviveBlankLines: a document that groups its headers must keep
+// every one below a gap. Each comment is its own HTML block; if a blank line
+// ended the run, the Label would be neither applied nor removed, and would be
+// published as page text.
 func TestHeadersSurviveBlankLines(t *testing.T) {
 	meta, body, err := extract(t, `<!-- Space: TEST -->
 <!-- Title: Grouped -->
@@ -62,10 +61,10 @@ Some prose.
 		"a comment mark did not consume has to stay where the author put it")
 }
 
-// TestIncludeAmongHeadersStaysInBody pins the fix for an Include written inside
-// the header block. Includes are expanded later, from the body, but the header
-// run was cut out in one piece -- so the directive was deleted before anything
-// could expand it and the page went up missing a whole section, with a zero
+// TestIncludeAmongHeadersStaysInBody covers an Include written inside the
+// header block. Includes are expanded later, from the body, so cutting the
+// header run out in one piece would delete the directive before anything could
+// expand it, and the page would go up missing a whole section, with a zero
 // exit code.
 func TestIncludeAmongHeadersStaysInBody(t *testing.T) {
 	meta, body, err := extract(t, `<!-- Space: TEST -->
@@ -169,4 +168,72 @@ Body.
 	assert.Equal(t, "After Macro", meta.Title)
 	assert.Contains(t, body, "<macro>")
 	assert.NotContains(t, body, "<!-- Title:")
+}
+
+// The Column-Widths directive is not a header: it must neither be rejected as a
+// misspelled one nor be taken out of the body.
+func TestColumnWidthsDirectiveIsNotAHeader(t *testing.T) {
+	directive := "<!-- Column-Widths: 160,720 -->"
+	table := "| a | b |\n|---|---|\n| 1 | 2 |\n"
+
+	cases := map[string]string{
+		"first line of the document": directive + "\n" + table,
+		"between headers and body":   "<!-- Space: DOC -->\n<!-- Title: Example -->\n\n" + directive + "\n\n" + table,
+		"between two headers":        "<!-- Space: DOC -->\n" + directive + "\n<!-- Title: Example -->\n\n" + table,
+	}
+
+	for name, doc := range cases {
+		t.Run(name, func(t *testing.T) {
+			meta, body, err := ExtractMeta([]byte(doc), ExtractOptions{})
+			require.NoError(t, err)
+
+			assert.Contains(t, string(body), directive)
+			if meta != nil && name != "first line of the document" {
+				assert.Equal(t, "DOC", meta.Space)
+			}
+		})
+	}
+}
+
+// TestHeaderScanSkipsAClosingLine pins the header scan on a comment that spans
+// lines: the scan reads the block a line at a time, without the line that
+// closed it. The first line of such a comment is never a header, as a header
+// line holds the "-->" that would have closed it there, so the scan stops on
+// it either way.
+func TestHeaderScanSkipsAClosingLine(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, title, space, body string
+	}{
+		{
+			name:  "a header's text on the closing line",
+			input: "<!-- Space: S -->\n<!-- note\nTitle: x -->\n\nbody\n",
+			space: "S",
+			body:  "<!-- note\nTitle: x -->\n\nbody\n",
+		},
+		{
+			name:  "a whole header on the closing line",
+			input: "<!-- Space: S -->\n<!--\n<!-- Title: x -->\nbody\n",
+			space: "S",
+			body:  "<!--\n<!-- Title: x -->\nbody\n",
+		},
+		{
+			name:  "a header on the closing line of the first comment",
+			input: "<!-- note\n<!-- Title: x -->\n\nbody\n",
+			body:  "<!-- note\n<!-- Title: x -->\n\nbody\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, body, err := extract(t, tc.input)
+			require.NoError(t, err)
+
+			if tc.space == "" {
+				assert.Nil(t, meta)
+			} else {
+				require.NotNil(t, meta)
+				assert.Equal(t, tc.space, meta.Space)
+				assert.Equal(t, tc.title, meta.Title)
+			}
+			assert.Equal(t, tc.body, body)
+		})
+	}
 }

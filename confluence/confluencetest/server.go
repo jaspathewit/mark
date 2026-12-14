@@ -14,9 +14,12 @@ package confluencetest
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,17 +36,28 @@ type Page struct {
 	ParentID string
 	Version  int64
 	Message  string
-	Body     string
-	Labels   []string
+	// When is the version's time as Confluence writes it, ISO 8601; empty
+	// leaves it out.
+	When   string
+	Body   string
+	Labels []string
 
 	// Trashed and Archived record what became of a page, so a test can tell
 	// "moved to the trash" from "gone" and from "archived".
 	Trashed  bool
 	Archived bool
 
-	// UpdateRestrictedTo is who the last update restriction named: the
-	// accountId on Cloud, the username on Server.
+	// UpdateRestrictedTo is who may update the page: the accountId on Cloud,
+	// the username on Server. ReadRestrictedTo is the same for read, and
+	// RestrictedGroups the groups each operation names. A POST adds users to
+	// an operation and a PUT replaces all of them, as Confluence's do.
 	UpdateRestrictedTo []string
+	ReadRestrictedTo   []string
+	RestrictedGroups   map[string][]string
+
+	// handVersion is the version EditPage made last, which somebody other
+	// than the current user wrote.
+	handVersion int64
 }
 
 // Status is what v1 reports for the page and, more to the point, what it
@@ -69,6 +83,41 @@ type Attachment struct {
 	// MinorEdit is the minorEdit form field of the latest upload, exactly as
 	// sent: empty when the field was missing.
 	MinorEdit string
+	// Data is the content of the latest upload, served at the download link.
+	Data []byte
+	// MediaType is the media type the listings record for the file and its
+	// download is served as. Empty, it is the one the filename's extension
+	// names, or application/octet-stream.
+	MediaType string
+}
+
+// mediaType is the media type Confluence records for the attachment.
+func (a *Attachment) mediaType() string {
+	if a.MediaType != "" {
+		return a.MediaType
+	}
+	if byExtension := mime.TypeByExtension(path.Ext(a.Filename)); byExtension != "" {
+		if mediaType, _, err := mime.ParseMediaType(byExtension); err == nil {
+			return mediaType
+		}
+	}
+	return "application/octet-stream"
+}
+
+// v1JSON is the attachment as v1 lists it: the media type under metadata and
+// under extensions, beside the size.
+func (a *Attachment) v1JSON() map[string]any {
+	mediaType := a.mediaType()
+	return map[string]any{
+		"id":         a.ID,
+		"title":      a.Filename,
+		"metadata":   map[string]any{"comment": a.Comment, "mediaType": mediaType},
+		"extensions": map[string]any{"comment": a.Comment, "mediaType": mediaType, "fileSize": len(a.Data)},
+		"_links": map[string]any{
+			"context":  "/wiki",
+			"download": downloadLink(a.PageID, a.Filename),
+		},
+	}
 }
 
 // InlineComment is a comment returned by the child/comment endpoint.
@@ -102,6 +151,9 @@ type User struct {
 	Username  string
 	FullName  string
 	Email     string
+	// AccountType is Cloud's kind of account, such as "app"; empty leaves it
+	// out of a version's author, as Data Center does.
+	AccountType string
 }
 
 // Request is a single recorded inbound request.
@@ -132,6 +184,14 @@ type Server struct {
 	currentUser User
 	requests    []Request
 
+	// watchers holds, for each page, the accountId -- or on Data Center the
+	// username -- of everyone watching it.
+	watchers map[string]map[string]bool
+
+	// watchOnWrite makes whoever writes to a page watch it; see
+	// SetWatchOnWrite.
+	watchOnWrite bool
+
 	// dataCenter makes the fake answer as Server or Data Center; see
 	// SetDataCenter.
 	dataCenter bool
@@ -145,9 +205,16 @@ type Server struct {
 	// failHeaders are added to every response a FailFunc handles.
 	failHeaders http.Header
 
+	// denied holds, for each space key, the operations the current user may
+	// not do there, as "operation targetType"; see Deny.
+	denied map[string]map[string]bool
+
+	// hideOperations leaves operations out of a space; see HideOperations.
+	hideOperations bool
+
 	// SiteBase is echoed as `_links.base` on content create/search responses
 	// when set. Empty omits the field so tests can still exercise the client's
-	// api.BaseURL fallback. Real Confluence Cloud puts the tenant wiki URL
+	// api.BaseURL() fallback. Real Confluence Cloud puts the tenant wiki URL
 	// here even when the request went through api.atlassian.com.
 	SiteBase string
 }
@@ -156,10 +223,20 @@ type Server struct {
 func New(t *testing.T) *Server {
 	t.Helper()
 
+	s := Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// Start starts a fake Confluence outside a test, for an example; the caller
+// closes it.
+func Start() *Server {
 	s := &Server{
 		pages:    map[string]*Page{},
 		spaces:   map[string]*Space{},
 		comments: map[string][]InlineComment{},
+		watchers: map[string]map[string]bool{},
+		denied:   map[string]map[string]bool{},
 		nextID:   1000,
 		currentUser: User{
 			AccountID: "acct-current",
@@ -168,7 +245,6 @@ func New(t *testing.T) *Server {
 		},
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handle))
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -219,6 +295,22 @@ func (s *Server) ResetRequests() {
 func (s *Server) newID() string {
 	s.nextID++
 	return strconv.Itoa(s.nextID)
+}
+
+// spaceKeyLocked returns the key of the space that key names. Confluence
+// matches a space key without regard to case, so a request may spell one
+// either way; a key naming no space is returned as given. The caller holds
+// s.mu.
+func (s *Server) spaceKeyLocked(key string) string {
+	if _, ok := s.spaces[key]; ok {
+		return key
+	}
+	for known := range s.spaces {
+		if strings.EqualFold(known, key) {
+			return known
+		}
+	}
+	return key
 }
 
 // AddSpace registers a space and returns it.
@@ -313,6 +405,16 @@ func (s *Server) DeletePage(id string) {
 	delete(s.pages, id)
 }
 
+// TrashPage moves a page to the trash, as someone deleting it in the
+// Confluence UI does: the page keeps its id and is no longer live.
+func (s *Server) TrashPage(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.pages[id]; ok {
+		p.Trashed = true
+	}
+}
+
 // archiveContent serves the bulk archive endpoint, which takes a list of pages
 // rather than addressing one by id.
 func (s *Server) archiveContent(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +469,16 @@ func (s *Server) AddAttachment(pageID, filename, comment string) *Attachment {
 	return a
 }
 
+// AddAttachmentData attaches a file with content to a page, which its
+// download link then serves.
+func (s *Server) AddAttachmentData(pageID, filename string, data []byte) *Attachment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := &Attachment{ID: s.newID(), PageID: pageID, Filename: filename, Data: append([]byte(nil), data...)}
+	s.attachments = append(s.attachments, a)
+	return a
+}
+
 // AddComment adds an inline comment to a page.
 func (s *Server) AddComment(pageID string, c InlineComment) {
 	s.mu.Lock()
@@ -386,6 +498,99 @@ func (s *Server) SetCurrentUser(u User) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.currentUser = u
+}
+
+// Watchers returns who watches a page, sorted: accountIds, or usernames on
+// Data Center.
+func (s *Server) Watchers(pageID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []string{}
+	for watcher := range s.watchers[pageID] {
+		out = append(out, watcher)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// watch serves /user/watch/content/{id}: GET asks whether the user watches
+// the page, POST starts and DELETE stops. The user is the one accountId or
+// username names, and the authenticated user when neither does; naming
+// anyone else on Cloud takes an accountId, and a username is refused there.
+func (s *Server) watch(w http.ResponseWriter, r *http.Request, pageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if p, ok := s.pages[pageID]; !ok || p.Trashed {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + pageID})
+		return
+	}
+
+	query := r.URL.Query()
+	user := s.currentWatcher()
+	switch {
+	case query.Get("accountId") != "" && !s.dataCenter:
+		user = query.Get("accountId")
+	case query.Get("username") != "" && s.dataCenter:
+		user = query.Get("username")
+	case query.Get("accountId") != "" || query.Get("username") != "":
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "this platform names a user another way"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"watching": s.watchers[pageID][user]})
+	case http.MethodPost:
+		if !checkXSRF(w, r) {
+			return
+		}
+		s.addWatcher(pageID, user)
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodDelete:
+		if !checkXSRF(w, r) {
+			return
+		}
+		delete(s.watchers[pageID], user)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// SetWatchOnWrite makes the fake do what Confluence does by default: whoever
+// creates, updates, moves or labels a page, or uploads a file to it, starts
+// watching it.
+func (s *Server) SetWatchOnWrite() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watchOnWrite = true
+}
+
+// wroteTo makes the current user watch a page they wrote to, under
+// SetWatchOnWrite. The caller holds s.mu.
+func (s *Server) wroteTo(pageID string) {
+	if !s.watchOnWrite {
+		return
+	}
+	s.addWatcher(pageID, s.currentWatcher())
+}
+
+// currentWatcher is how the watchers record the current user: by accountId on
+// Cloud, by username on Server and Data Center. The caller holds s.mu.
+func (s *Server) currentWatcher() string {
+	if s.dataCenter {
+		return s.currentUser.Username
+	}
+	return s.currentUser.AccountID
+}
+
+// addWatcher makes user watch a page. The caller holds s.mu.
+func (s *Server) addWatcher(pageID, user string) {
+	if s.watchers[pageID] == nil {
+		s.watchers[pageID] = map[string]bool{}
+	}
+	s.watchers[pageID][user] = true
 }
 
 // SetDataCenter makes the fake answer as Confluence Server or Data Center: the
@@ -412,9 +617,38 @@ func (s *Server) Page(id string) *Page {
 		cp := *p
 		cp.Labels = append([]string(nil), p.Labels...)
 		cp.UpdateRestrictedTo = append([]string(nil), p.UpdateRestrictedTo...)
+		cp.ReadRestrictedTo = append([]string(nil), p.ReadRestrictedTo...)
+		if p.RestrictedGroups != nil {
+			cp.RestrictedGroups = map[string][]string{}
+			for operation, groups := range p.RestrictedGroups {
+				cp.RestrictedGroups[operation] = append([]string(nil), groups...)
+			}
+		}
 		return &cp
 	}
 	return nil
+}
+
+// SetRestrictions restricts an operation on a page to users and groups, as
+// somebody doing it in the Confluence UI would.
+func (s *Server) SetRestrictions(pageID, operation string, users, groups []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p, ok := s.pages[pageID]
+	if !ok {
+		return
+	}
+	switch operation {
+	case "read":
+		p.ReadRestrictedTo = append([]string(nil), users...)
+	case "update":
+		p.UpdateRestrictedTo = append([]string(nil), users...)
+	}
+	if p.RestrictedGroups == nil {
+		p.RestrictedGroups = map[string][]string{}
+	}
+	p.RestrictedGroups[operation] = append([]string(nil), groups...)
 }
 
 // RenamePage retitles a page, as somebody doing it in the Confluence UI would
@@ -461,7 +695,37 @@ func (s *Server) EditPage(id, body string) {
 		p.Body = body
 		p.Version++
 		p.Message = "edited by hand"
+		p.handVersion = p.Version
 	}
+}
+
+// WritePage stands in for a write by the current user that a test lets land
+// on the side, such as an update still in flight when its answer was lost.
+func (s *Server) WritePage(id, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if p, ok := s.pages[id]; ok {
+		p.Body = body
+		p.Version++
+	}
+}
+
+// versionBy is who wrote a page's current version: somebody else for one
+// EditPage made, and the current user for any other.
+func (s *Server) versionBy(p *Page) map[string]any {
+	u := s.currentUser
+	if p.handVersion == p.Version {
+		u = User{AccountID: "acct-by-hand", UserKey: "key-by-hand", Username: "by-hand"}
+	}
+
+	by := map[string]any{}
+	for key, value := range map[string]string{"accountId": u.AccountID, "userKey": u.UserKey, "username": u.Username, "accountType": u.AccountType} {
+		if value != "" {
+			by[key] = value
+		}
+	}
+	return by
 }
 
 // Attachments returns the attachments stored for a page.
@@ -556,10 +820,15 @@ func (s *Server) pageJSON(p *Page, expand map[string]bool) map[string]any {
 		expandable["ancestors"] = ""
 	}
 	if expand["version"] {
-		out["version"] = map[string]any{
+		version := map[string]any{
 			"number":  p.Version,
 			"message": p.Message,
+			"by":      s.versionBy(p),
 		}
+		if p.When != "" {
+			version["when"] = p.When
+		}
+		out["version"] = version
 	} else {
 		expandable["version"] = ""
 	}
@@ -574,6 +843,11 @@ func (s *Server) pageJSON(p *Page, expand map[string]bool) map[string]any {
 		}
 	} else {
 		expandable["body"] = ""
+	}
+	if expand["space"] {
+		out["space"] = map[string]any{"key": p.SpaceKey}
+	} else {
+		expandable["space"] = ""
 	}
 	if len(expandable) > 0 {
 		out["_expandable"] = expandable
@@ -696,10 +970,20 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
 
 	// The api.atlassian.com gateway mounts a site under /ex/confluence/<id>,
-	// and a test that stands in for the gateway uses that base path.
+	// and a test that stands in for the gateway uses that base path. It
+	// proxies the API only, not the site's download servlet.
+	gateway := false
 	if rest, ok := strings.CutPrefix(path, "/ex/confluence/"); ok {
 		_, rest, _ = strings.Cut(rest, "/")
 		path = "/" + rest
+		gateway = true
+	}
+
+	// Attachments are downloaded from the site rather than the API, under the
+	// context the listings name.
+	if rest, ok := strings.CutPrefix(strings.TrimPrefix(path, "/wiki"), "/download/attachments/"); ok && !gateway {
+		s.download(w, r, rest)
+		return
 	}
 
 	switch {
@@ -741,14 +1025,20 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request, path string) {
 			"publicName":  u.FullName,
 		})
 
+	case strings.HasPrefix(path, "/user/watch/content/"):
+		s.watch(w, r, strings.TrimPrefix(path, "/user/watch/content/"))
+
 	case path == "/search/user" || path == "/search":
 		// The same endpoint serves user lookup and the CQL folder search; the
 		// query says which.
-		if strings.Contains(r.URL.Query().Get("cql"), "type=folder") {
+		if cqlValue(r.URL.Query().Get("cql"), "type", "=") == "folder" {
 			s.searchFolder(w, r)
 			return
 		}
 		s.searchUser(w, r)
+
+	case strings.HasPrefix(path, "/space/") && strings.HasSuffix(path, "/content/page"):
+		s.spacePages(w, r, strings.TrimSuffix(strings.TrimPrefix(path, "/space/"), "/content/page"))
 
 	case strings.HasPrefix(path, "/space/"):
 		s.getSpace(w, r, strings.TrimPrefix(path, "/space/"))
@@ -765,13 +1055,17 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request, path string) {
 		case sub == "child/attachment":
 			s.childAttachment(w, r, id)
 		case strings.HasPrefix(sub, "child/attachment/"):
-			// .../child/attachment/{attachID}/data -- attachment update
+			// .../child/attachment/{attachID}/data -- attachment update, and
+			// .../child/attachment/{attachID}/download -- its content
 			attachID, rest, _ := strings.Cut(strings.TrimPrefix(sub, "child/attachment/"), "/")
-			if rest != "data" {
+			switch rest {
+			case "data":
+				s.updateAttachment(w, r, id, attachID)
+			case "download":
+				s.downloadByID(w, r, id, attachID)
+			default:
 				http.NotFound(w, r)
-				return
 			}
-			s.updateAttachment(w, r, id, attachID)
 		case sub == "child/page":
 			s.childPages(w, r, id)
 		case sub == "child/comment":
@@ -782,6 +1076,8 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request, path string) {
 			s.moveContent(w, r, id, position, target)
 		case sub == "label":
 			s.label(w, r, id)
+		case sub == "copy":
+			s.copyContent(w, r, id)
 		case sub == "property":
 			// v1 content properties: POST creates, GET without a key lists.
 			s.contentProperties(w, r, id, "")
@@ -806,7 +1102,7 @@ func (s *Server) handleV2(w http.ResponseWriter, r *http.Request, path string) {
 		defer s.mu.Unlock()
 		results := []map[string]any{}
 		for _, sp := range s.spaces {
-			if key == "" || sp.Key == key {
+			if key == "" || strings.EqualFold(sp.Key, key) {
 				// v2 reports the homepage as an id, unlike v1 which expands the
 				// whole page object. FindHomePage's v2 fallback resolves it with
 				// a second call, so the field has to be here for that path to be
@@ -814,6 +1110,7 @@ func (s *Server) handleV2(w http.ResponseWriter, r *http.Request, path string) {
 				results = append(results, map[string]any{
 					"id":         sp.ID,
 					"key":        sp.Key,
+					"name":       sp.Key,
 					"homepageId": sp.HomepageID,
 				})
 			}
@@ -900,9 +1197,55 @@ func (s *Server) handleV2(w http.ResponseWriter, r *http.Request, path string) {
 				s.spaceProperties(w, r, "spaces", spaceID, strings.TrimPrefix(propertyID, "/"))
 				return
 			}
+			if sub == "" && r.Method == http.MethodGet {
+				s.spaceV2ByID(w, spaceID)
+				return
+			}
+			if sub == "operations" && r.Method == http.MethodGet {
+				s.spaceOperationsV2(w, spaceID)
+				return
+			}
 		}
 		http.NotFound(w, r)
 	}
+}
+
+// spaceV2ByID serves GET /spaces/{id}, which names a space by its v2 id.
+func (s *Server) spaceV2ByID(w http.ResponseWriter, spaceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, sp := range s.spaces {
+		if sp.ID == spaceID {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":         sp.ID,
+				"key":        sp.Key,
+				"homepageId": sp.HomepageID,
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusNotFound, map[string]any{"message": "no space with id " + spaceID})
+}
+
+// spaceOperationsV2 serves GET /spaces/{id}/operations.
+func (s *Server) spaceOperationsV2(w http.ResponseWriter, spaceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, sp := range s.spaces {
+		if sp.ID == spaceID {
+			out := map[string]any{}
+			if !s.hideOperations {
+				out["operations"] = s.operationsJSON(sp.Key)
+			}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusNotFound, map[string]any{"message": "no space with id " + spaceID})
 }
 
 // isContentOfType reports whether id names content of the given type.
@@ -974,6 +1317,137 @@ func (s *Server) putContentProperty(ownerID, key string, value []byte) *SpacePro
 	return p
 }
 
+// spacePages serves v1's listing of a space's pages. Only depth=root is
+// served: the pages beneath no other, in the order they were added, which is
+// the order of their ids: childOrder keeps no order for the top of a space.
+func (s *Server) spacePages(w http.ResponseWriter, r *http.Request, key string) {
+	if r.Method != http.MethodGet || r.URL.Query().Get("depth") != "root" {
+		http.Error(w, "only depth=root is served", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key = s.spaceKeyLocked(key)
+	if _, ok := s.spaces[key]; !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no space with key " + key})
+		return
+	}
+
+	var roots []*Page
+	for _, p := range s.pages {
+		if p.SpaceKey == key && p.ParentID == "" && p.Type == "page" && !p.Trashed {
+			roots = append(roots, p)
+		}
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		a, _ := strconv.Atoi(roots[i].ID)
+		b, _ := strconv.Atoi(roots[j].ID)
+		return a < b
+	})
+
+	page, hasNext := paginate(r, roots)
+	results := []map[string]any{}
+	for _, p := range page {
+		results = append(results, s.pageJSON(p, expansions(r)))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "_links": linksWithNext(hasNext)})
+}
+
+// copyContent serves v1's copy of a single page: a new page under the
+// destination, with the source's body, and its labels, attachments and
+// content properties when asked for. Restrictions never come along here.
+// Data Center answers 404, as an instance without the endpoint would.
+func (s *Server) copyContent(w http.ResponseWriter, r *http.Request, sourceID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var payload struct {
+		CopyAttachments bool `json:"copyAttachments"`
+		CopyLabels      bool `json:"copyLabels"`
+		CopyProperties  bool `json:"copyProperties"`
+		Destination     struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"destination"`
+		PageTitle string `json:"pageTitle"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "bad body"})
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.dataCenter {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no such endpoint"})
+		return
+	}
+
+	source, ok := s.pages[sourceID]
+	if !ok || source.Trashed {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + sourceID})
+		return
+	}
+	parent, ok := s.pages[payload.Destination.Value]
+	if payload.Destination.Type != "parent_page" || !ok || parent.Trashed {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "destination must be an existing parent_page"})
+		return
+	}
+
+	title := payload.PageTitle
+	if title == "" {
+		title = source.Title
+	}
+	for _, p := range s.pages {
+		if p.SpaceKey == parent.SpaceKey && strings.EqualFold(p.Title, title) && p.Type == source.Type && !p.Trashed {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"message": fmt.Sprintf("A page with this title already exists: %q", title),
+			})
+			return
+		}
+	}
+
+	made := &Page{
+		ID:       s.newID(),
+		Title:    title,
+		Type:     source.Type,
+		SpaceKey: parent.SpaceKey,
+		ParentID: parent.ID,
+		Version:  1,
+		Body:     source.Body,
+	}
+	if payload.CopyLabels {
+		made.Labels = append([]string(nil), source.Labels...)
+	}
+	s.pages[made.ID] = made
+	s.placeChild(parent.ID, made.ID, "")
+
+	if payload.CopyAttachments {
+		for _, a := range s.attachments {
+			if a.PageID == sourceID {
+				copied := *a
+				copied.ID, copied.PageID = s.newID(), made.ID
+				copied.Data = append([]byte(nil), a.Data...)
+				s.attachments = append(s.attachments, &copied)
+			}
+		}
+	}
+	if payload.CopyProperties {
+		for _, p := range s.properties {
+			if p.OwnerID == sourceID {
+				s.putContentProperty(made.ID, p.Key, p.Value)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, s.pageJSON(made, fullExpansion))
+}
+
 // moveContent reparents a page, which is how mark puts an existing page inside
 // a folder.
 func (s *Server) moveContent(w http.ResponseWriter, r *http.Request, contentID, position, targetID string) {
@@ -1015,6 +1489,7 @@ func (s *Server) moveContent(w http.ResponseWriter, r *http.Request, contentID, 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "unknown position " + position})
 		return
 	}
+	s.wroteTo(p.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{"id": p.ID})
 }
@@ -1048,8 +1523,8 @@ func (s *Server) movePageAction(w http.ResponseWriter, r *http.Request) {
 
 	var target *Page
 	for _, candidate := range s.pages {
-		if candidate.SpaceKey == query.Get("spaceKey") &&
-			candidate.Title == query.Get("targetTitle") &&
+		if strings.EqualFold(candidate.SpaceKey, query.Get("spaceKey")) &&
+			strings.EqualFold(candidate.Title, query.Get("targetTitle")) &&
 			!candidate.Trashed && !candidate.Archived {
 			target = candidate
 			break
@@ -1074,6 +1549,7 @@ func (s *Server) movePageAction(w http.ResponseWriter, r *http.Request) {
 		refuse("unknown position " + query.Get("position"))
 		return
 	}
+	s.wroteTo(p.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"page": map[string]any{"id": p.ID, "title": p.Title},
@@ -1318,13 +1794,13 @@ func (s *Server) searchContent(w http.ResponseWriter, r *http.Request) {
 
 	var matches []*Page
 	for _, p := range s.pages {
-		if spaceKey != "" && p.SpaceKey != spaceKey {
+		if spaceKey != "" && !strings.EqualFold(p.SpaceKey, spaceKey) {
 			continue
 		}
 		if pageType != "" && p.Type != pageType {
 			continue
 		}
-		if title != "" && p.Title != title {
+		if title != "" && !strings.EqualFold(p.Title, title) {
 			continue
 		}
 		if !wanted["any"] && !wanted[p.Status()] {
@@ -1380,6 +1856,7 @@ func (s *Server) createContent(w http.ResponseWriter, r *http.Request) {
 	// Creating content does not create the space it goes into. A fake that
 	// did would let a misspelt or unresolved space key through as a new page
 	// in a space that exists nowhere else.
+	payload.Space.Key = s.spaceKeyLocked(payload.Space.Key)
 	if _, ok := s.spaces[payload.Space.Key]; !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"message": "no space with key " + payload.Space.Key,
@@ -1389,7 +1866,7 @@ func (s *Server) createContent(w http.ResponseWriter, r *http.Request) {
 
 	// Confluence rejects a duplicate title within a space.
 	for _, p := range s.pages {
-		if p.SpaceKey == payload.Space.Key && p.Title == payload.Title && p.Type == payload.Type {
+		if p.SpaceKey == payload.Space.Key && strings.EqualFold(p.Title, payload.Title) && p.Type == payload.Type {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"message": fmt.Sprintf("A page with this title already exists: %q", payload.Title),
 			})
@@ -1412,6 +1889,7 @@ func (s *Server) createContent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pages[p.ID] = p
 	s.placeChild(p.ParentID, p.ID, "")
+	s.wroteTo(p.ID)
 	writeJSON(w, http.StatusOK, s.pageJSON(p, fullExpansion))
 }
 
@@ -1452,6 +1930,11 @@ func (s *Server) contentByID(w http.ResponseWriter, r *http.Request, id string) 
 		}
 		writeJSON(w, http.StatusOK, s.pageJSON(p, expansions(r, "version")))
 	case http.MethodPut:
+		// A page in the trash is no more there to update than to read.
+		if p.Trashed {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + id})
+			return
+		}
 		var payload struct {
 			Title string `json:"title"`
 			// A pointer, so that an absent key and an empty list are different
@@ -1491,6 +1974,7 @@ func (s *Server) contentByID(w http.ResponseWriter, r *http.Request, id string) 
 		}
 		p.Version = payload.Version.Number
 		p.Message = payload.Version.Message
+		s.wroteTo(p.ID)
 		p.Body = payload.Body.Storage.Value
 		if payload.Title != "" {
 			p.Title = payload.Title
@@ -1523,11 +2007,56 @@ func (s *Server) contentByID(w http.ResponseWriter, r *http.Request, id string) 
 	}
 }
 
+// spaceOperations are what the current user may do in every space, until
+// Deny takes one away.
+var spaceOperations = [][2]string{
+	{"read", "space"},
+	{"create", "page"},
+	{"create", "blogpost"},
+	{"create", "attachment"},
+	{"create", "comment"},
+	{"delete", "page"},
+	{"archive", "page"},
+	{"restrict_content", "space"},
+	{"administer", "space"},
+}
+
+// Deny takes an operation on a target type away from the current user in a
+// space: Deny("DOCS", "create", "page").
+func (s *Server) Deny(spaceKey, operation, targetType string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.denied[spaceKey] == nil {
+		s.denied[spaceKey] = map[string]bool{}
+	}
+	s.denied[spaceKey][operation+" "+targetType] = true
+}
+
+// HideOperations makes a space answer without operations, as a Confluence
+// that does not report them does.
+func (s *Server) HideOperations() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hideOperations = true
+}
+
+// operationsJSON is what the current user may do in a space. The caller
+// holds s.mu.
+func (s *Server) operationsJSON(spaceKey string) []map[string]any {
+	out := []map[string]any{}
+	for _, op := range spaceOperations {
+		if !s.denied[spaceKey][op[0]+" "+op[1]] {
+			out = append(out, map[string]any{"operation": op[0], "targetType": op[1]})
+		}
+	}
+	return out
+}
+
 func (s *Server) getSpace(w http.ResponseWriter, r *http.Request, key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sp, ok := s.spaces[key]
+	sp, ok := s.spaces[s.spaceKeyLocked(key)]
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no space " + key})
 		return
@@ -1543,6 +2072,9 @@ func (s *Server) getSpace(w http.ResponseWriter, r *http.Request, key string) {
 	// The homepage is there only when expanded, and then with only what
 	// homepage.<property> asks of it.
 	expand := expansions(r)
+	if expand["operations"] && !s.hideOperations {
+		out["operations"] = s.operationsJSON(sp.Key)
+	}
 	if sp.HomepageID != "" && expand["homepage"] {
 		if hp, ok := s.pages[sp.HomepageID]; ok {
 			out["homepage"] = s.pageJSON(hp, nestedExpansions(expand, "homepage"))
@@ -1568,15 +2100,7 @@ func (s *Server) childAttachment(w http.ResponseWriter, r *http.Request, pageID 
 
 		results := []map[string]any{}
 		for _, a := range page {
-			results = append(results, map[string]any{
-				"id":       a.ID,
-				"title":    a.Filename,
-				"metadata": map[string]any{"comment": a.Comment},
-				"_links": map[string]any{
-					"context":  "/wiki",
-					"download": downloadLink(a.PageID, a.Filename),
-				},
-			})
+			results = append(results, a.v1JSON())
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"results": results,
@@ -1587,7 +2111,7 @@ func (s *Server) childAttachment(w http.ResponseWriter, r *http.Request, pageID 
 		if !checkXSRF(w, r) {
 			return
 		}
-		filename, comment, minorEdit, ok := parseMultipartAttachment(w, r)
+		filename, comment, minorEdit, data, ok := parseMultipartAttachment(w, r)
 		if !ok {
 			return
 		}
@@ -1604,21 +2128,14 @@ func (s *Server) childAttachment(w http.ResponseWriter, r *http.Request, pageID 
 			}
 		}
 		a := &Attachment{
-			ID: s.newID(), PageID: pageID, Filename: filename, Comment: comment, MinorEdit: minorEdit,
+			ID: s.newID(), PageID: pageID, Filename: filename, Comment: comment, MinorEdit: minorEdit, Data: data,
 		}
 		s.attachments = append(s.attachments, a)
+		s.wroteTo(pageID)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"_links": map[string]any{"context": "/wiki"},
-			"results": []map[string]any{{
-				"id":       a.ID,
-				"title":    a.Filename,
-				"metadata": map[string]any{"comment": a.Comment},
-				"_links": map[string]any{
-					"context":  "/wiki",
-					"download": downloadLink(pageID, a.Filename),
-				},
-			}},
+			"_links":  map[string]any{"context": "/wiki"},
+			"results": []map[string]any{a.v1JSON()},
 		})
 
 	default:
@@ -1637,7 +2154,7 @@ func (s *Server) updateAttachment(w http.ResponseWriter, r *http.Request, pageID
 	if !checkXSRF(w, r) {
 		return
 	}
-	_, comment, minorEdit, ok := parseMultipartAttachment(w, r)
+	_, comment, minorEdit, data, ok := parseMultipartAttachment(w, r)
 	if !ok {
 		return
 	}
@@ -1650,9 +2167,13 @@ func (s *Server) updateAttachment(w http.ResponseWriter, r *http.Request, pageID
 			break
 		}
 	}
+	var updated map[string]any
 	if found != nil {
 		found.Comment = comment
 		found.MinorEdit = minorEdit
+		found.Data = data
+		s.wroteTo(pageID)
+		updated = found.v1JSON()
 	}
 	s.mu.Unlock()
 
@@ -1660,14 +2181,7 @@ func (s *Server) updateAttachment(w http.ResponseWriter, r *http.Request, pageID
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no such attachment"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":    found.ID,
-		"title": found.Filename,
-		"_links": map[string]any{
-			"context":  "/wiki",
-			"download": downloadLink(pageID, found.Filename),
-		},
-	})
+	writeJSON(w, http.StatusOK, updated)
 }
 
 // checkXSRF refuses a multipart upload that does not carry the header
@@ -1684,7 +2198,7 @@ func checkXSRF(w http.ResponseWriter, r *http.Request) bool {
 
 // parseMultipartAttachment reads the file part and the comment of an upload,
 // and answers 400 itself when there is no file in it.
-func parseMultipartAttachment(w http.ResponseWriter, r *http.Request) (filename, comment, minorEdit string, ok bool) {
+func parseMultipartAttachment(w http.ResponseWriter, r *http.Request) (filename, comment, minorEdit string, data []byte, ok bool) {
 	// Test fixtures are small; a tight cap keeps a runaway test from buffering
 	// to disk. Uploads larger than this are not something the fake supports.
 	const maxAttachmentBytes = 8 << 20
@@ -1693,13 +2207,67 @@ func parseMultipartAttachment(w http.ResponseWriter, r *http.Request) (filename,
 		minorEdit = r.FormValue("minorEdit")
 		if headers := r.MultipartForm.File["file"]; len(headers) > 0 {
 			filename = headers[0].Filename
+			if file, err := headers[0].Open(); err == nil {
+				data, _ = io.ReadAll(file)
+				_ = file.Close()
+			}
 		}
 	}
 	if filename == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "no file in the upload"})
-		return "", "", "", false
+		return "", "", "", nil, false
 	}
-	return filename, comment, minorEdit, true
+	return filename, comment, minorEdit, data, true
+}
+
+// download serves an attachment's content at the download link the listings
+// name, under the context and without it.
+func (s *Server) download(w http.ResponseWriter, r *http.Request, rest string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	pageID, escaped, _ := strings.Cut(rest, "/")
+	filename, err := url.PathUnescape(escaped)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, a := range s.attachments {
+		if a.PageID == pageID && a.Filename == filename {
+			w.Header().Set("Content-Type", a.mediaType())
+			_, _ = w.Write(a.Data)
+			return
+		}
+	}
+
+	http.NotFound(w, r)
+}
+
+// downloadByID serves an attachment's content at the REST download endpoint.
+func (s *Server) downloadByID(w http.ResponseWriter, r *http.Request, pageID, attachID string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, a := range s.attachments {
+		if a.PageID == pageID && a.ID == attachID {
+			w.Header().Set("Content-Type", a.mediaType())
+			_, _ = w.Write(a.Data)
+			return
+		}
+	}
+
+	http.NotFound(w, r)
 }
 
 // childPages lists a page's children in the order the tree shows them, which
@@ -1712,6 +2280,14 @@ func (s *Server) childPages(w http.ResponseWriter, r *http.Request, parentID str
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Confluence lists the children of content it has, and answers anything
+	// else, a page in the trash included, with a 404, as it does for the page
+	// itself.
+	if p, ok := s.pages[parentID]; (!ok || p.Trashed) && s.folderByID(parentID) == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + parentID})
+		return
+	}
 
 	var children []*Page
 	for _, id := range s.childOrder[parentID] {
@@ -1736,6 +2312,11 @@ func (s *Server) childPages(w http.ResponseWriter, r *http.Request, parentID str
 // directChildren answers the v2 listing of a page's or a folder's children of
 // every type. Only pages and folders exist in this fake; the type field is
 // what a caller telling them apart relies on.
+//
+// Each route knows only its own parents, so a folder's id under /pages is a
+// 404 as much as one that names nothing. The tree's order is given only with
+// sort=child-position; otherwise the children come by id, which is how a
+// caller that forgets to ask finds out.
 func (s *Server) directChildren(w http.ResponseWriter, r *http.Request, collection, parentID string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1749,10 +2330,15 @@ func (s *Server) directChildren(w http.ResponseWriter, r *http.Request, collecti
 		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no such folder"})
 		return
 	}
+	if _, ok := s.pages[parentID]; collection == "pages" && !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no such page"})
+		return
+	}
 
 	children := []map[string]any{}
 	for _, id := range s.childOrder[parentID] {
-		if p, ok := s.pages[id]; ok && p.ParentID == parentID {
+		// The trash is not part of the tree, here as in the v1 listing.
+		if p, ok := s.pages[id]; ok && p.ParentID == parentID && !p.Trashed {
 			children = append(children, map[string]any{
 				"id": p.ID, "type": "page", "title": p.Title,
 			})
@@ -1764,6 +2350,13 @@ func (s *Server) directChildren(w http.ResponseWriter, r *http.Request, collecti
 				"id": f.ID, "type": "folder", "title": f.Title,
 			})
 		}
+	}
+	if r.URL.Query().Get("sort") != "child-position" {
+		sort.SliceStable(children, func(i, j int) bool {
+			a, _ := strconv.Atoi(children[i]["id"].(string))
+			b, _ := strconv.Atoi(children[j]["id"].(string))
+			return a < b
+		})
 	}
 
 	results, next := cursorPage(r, children)
@@ -1876,18 +2469,21 @@ func (s *Server) childComment(w http.ResponseWriter, r *http.Request, pageID str
 	})
 }
 
-// restriction records who a POSTed update restriction names on the page.
+// restriction answers the page's restriction endpoints: a GET of
+// byOperation reads them, a POST adds the users it names to an operation, and
+// a PUT replaces every restriction with its own.
 func (s *Server) restriction(w http.ResponseWriter, r *http.Request, pageID string) {
+	switch {
+	case r.Method == http.MethodPut:
+		s.replaceRestrictions(w, r, pageID)
+		return
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/restriction/byOperation"):
+		s.restrictionsByOperation(w, pageID)
+		return
+	}
+
 	if r.Method == http.MethodPost {
-		var payload []struct {
-			Operation    string `json:"operation"`
-			Restrictions struct {
-				User []struct {
-					AccountID string `json:"accountId"`
-					Username  string `json:"username"`
-				} `json:"user"`
-			} `json:"restrictions"`
-		}
+		var payload []restrictionEntry
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			http.Error(w, "bad payload", http.StatusBadRequest)
 			return
@@ -1896,21 +2492,115 @@ func (s *Server) restriction(w http.ResponseWriter, r *http.Request, pageID stri
 		s.mu.Lock()
 		if p, ok := s.pages[pageID]; ok {
 			for _, entry := range payload {
-				if entry.Operation != "update" {
-					continue
-				}
-				p.UpdateRestrictedTo = nil
 				for _, u := range entry.Restrictions.User {
-					if u.AccountID != "" {
-						p.UpdateRestrictedTo = append(p.UpdateRestrictedTo, u.AccountID)
-					} else {
-						p.UpdateRestrictedTo = append(p.UpdateRestrictedTo, u.Username)
+					id := u.AccountID
+					if id == "" {
+						id = u.Username
+					}
+					switch entry.Operation {
+					case "read":
+						if !contains(p.ReadRestrictedTo, id) {
+							p.ReadRestrictedTo = append(p.ReadRestrictedTo, id)
+						}
+					case "update":
+						if !contains(p.UpdateRestrictedTo, id) {
+							p.UpdateRestrictedTo = append(p.UpdateRestrictedTo, id)
+						}
 					}
 				}
 			}
 		}
 		s.mu.Unlock()
 	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"results": []any{}})
+}
+
+type restrictionEntry struct {
+	Operation    string `json:"operation"`
+	Restrictions struct {
+		User []struct {
+			AccountID string `json:"accountId"`
+			Username  string `json:"username"`
+		} `json:"user"`
+		Group []struct {
+			Name string `json:"name"`
+		} `json:"group"`
+	} `json:"restrictions"`
+}
+
+// restrictionsByOperation is the page's restrictions, keyed by operation, as
+// v1 answers with their users and groups expanded.
+func (s *Server) restrictionsByOperation(w http.ResponseWriter, pageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p, ok := s.pages[pageID]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + pageID})
+		return
+	}
+
+	out := map[string]any{}
+	for operation, ids := range map[string][]string{"read": p.ReadRestrictedTo, "update": p.UpdateRestrictedTo} {
+		users := []map[string]any{}
+		for _, id := range ids {
+			// The fake keeps whichever of the two the client sent, and the
+			// client reads the one its platform uses.
+			users = append(users, map[string]any{"type": "known", "accountId": id, "username": id})
+		}
+		groups := []map[string]any{}
+		for _, name := range p.RestrictedGroups[operation] {
+			groups = append(groups, map[string]any{"type": "group", "name": name})
+		}
+		out[operation] = map[string]any{
+			"operation": operation,
+			"restrictions": map[string]any{
+				"user":  map[string]any{"results": users, "size": len(users)},
+				"group": map[string]any{"results": groups, "size": len(groups)},
+			},
+		}
+	}
+
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) replaceRestrictions(w http.ResponseWriter, r *http.Request, pageID string) {
+	var payload []restrictionEntry
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p, ok := s.pages[pageID]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + pageID})
+		return
+	}
+
+	users := map[string][]string{}
+	groups := map[string][]string{}
+	for _, entry := range payload {
+		if entry.Operation != "read" && entry.Operation != "update" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"message": "unknown operation " + entry.Operation})
+			return
+		}
+		for _, u := range entry.Restrictions.User {
+			if u.AccountID != "" {
+				users[entry.Operation] = append(users[entry.Operation], u.AccountID)
+			} else {
+				users[entry.Operation] = append(users[entry.Operation], u.Username)
+			}
+		}
+		for _, g := range entry.Restrictions.Group {
+			groups[entry.Operation] = append(groups[entry.Operation], g.Name)
+		}
+	}
+
+	p.ReadRestrictedTo, p.UpdateRestrictedTo, p.RestrictedGroups = users["read"], users["update"], groups
 
 	writeJSON(w, http.StatusOK, map[string]any{"results": []any{}})
 }
@@ -1940,6 +2630,7 @@ func (s *Server) label(w http.ResponseWriter, r *http.Request, pageID string) {
 				p.Labels = append(p.Labels, l.Name)
 			}
 		}
+		s.wroteTo(pageID)
 
 	case http.MethodDelete:
 		name := r.URL.Query().Get("name")
@@ -1950,6 +2641,7 @@ func (s *Server) label(w http.ResponseWriter, r *http.Request, pageID string) {
 			}
 		}
 		p.Labels = kept
+		s.wroteTo(pageID)
 	}
 
 	labels := append([]string(nil), p.Labels...)
@@ -1976,21 +2668,54 @@ func (s *Server) label(w http.ResponseWriter, r *http.Request, pageID string) {
 // CQL string. The fake only needs to understand the handful of clauses mark
 // actually sends.
 func cqlValue(cql, field, op string) string {
-	clause := field + op
-	rest, ok := strings.CutPrefix(cql[max(strings.Index(cql, clause), 0):], clause)
-	if !ok || !strings.Contains(cql, clause) {
+	rest, ok := cutClause(cql, field+op)
+	if !ok {
 		return ""
 	}
 	if quoted, ok := strings.CutPrefix(rest, `"`); ok {
-		if end := strings.Index(quoted, `"`); end >= 0 {
-			return strings.ReplaceAll(quoted[:end], `\"`, `"`)
-		}
-		return ""
+		return unquoteCQL(quoted)
 	}
 	if end := strings.IndexAny(rest, " )"); end >= 0 {
 		return rest[:end]
 	}
 	return rest
+}
+
+// cutClause returns what follows the first clause in cql that is outside a
+// quoted literal, so a title holding "space=" is not read as the clause.
+func cutClause(cql, clause string) (string, bool) {
+	inQuote := false
+	for i := 0; i < len(cql); i++ {
+		switch {
+		case inQuote && cql[i] == '\\':
+			i++
+		case cql[i] == '"':
+			inQuote = !inQuote
+		case !inQuote && strings.HasPrefix(cql[i:], clause):
+			return cql[i+len(clause):], true
+		}
+	}
+	return "", false
+}
+
+// unquoteCQL reads a CQL string literal up to its closing quote, the opening
+// one already cut off: a backslash takes the character after it as written.
+// An unterminated literal is "".
+func unquoteCQL(quoted string) string {
+	var b strings.Builder
+	for i := 0; i < len(quoted); i++ {
+		switch quoted[i] {
+		case '"':
+			return b.String()
+		case '\\':
+			i++
+			if i == len(quoted) {
+				return ""
+			}
+		}
+		b.WriteByte(quoted[i])
+	}
+	return ""
 }
 
 func (s *Server) searchFolder(w http.ResponseWriter, r *http.Request) {
@@ -2004,7 +2729,7 @@ func (s *Server) searchFolder(w http.ResponseWriter, r *http.Request) {
 
 	matches := []map[string]any{}
 	for _, f := range s.folders {
-		if f.Title != title || (spaceKey != "" && f.SpaceKey != spaceKey) {
+		if !strings.EqualFold(f.Title, title) || (spaceKey != "" && !strings.EqualFold(f.SpaceKey, spaceKey)) {
 			continue
 		}
 		// ancestor= is any ancestor, as in Confluence, not only the parent.
@@ -2115,10 +2840,10 @@ func (s *Server) createFolder(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Confluence rejects a second folder with the same title under one parent,
-	// which is what makes a stranded reference visible rather than silent.
+	// Confluence rejects a second folder with the same title anywhere in the
+	// space, not only under the same parent.
 	for _, f := range s.folders {
-		if f.Title == payload.Title && f.ParentID == payload.ParentID && f.SpaceID == payload.SpaceID {
+		if strings.EqualFold(f.Title, payload.Title) && f.SpaceID == payload.SpaceID {
 			writeJSON(w, http.StatusBadRequest,
 				map[string]any{"message": "A folder exists with the same title"})
 			return
@@ -2168,10 +2893,14 @@ func (s *Server) contentJSONV2(p *Page, withBody bool) map[string]any {
 		"parentId":   p.ParentID,
 		"parentType": parentType,
 		"version": map[string]any{
-			"number":  p.Version,
-			"message": p.Message,
+			"number":   p.Version,
+			"message":  p.Message,
+			"authorId": s.versionBy(p)["accountId"],
 		},
 		"_links": s.pageLinks(p),
+	}
+	if p.When != "" {
+		out["version"].(map[string]any)["createdAt"] = p.When
 	}
 
 	if withBody {
@@ -2243,6 +2972,8 @@ func (s *Server) attachmentsV2(w http.ResponseWriter, r *http.Request, collectio
 			"title":        a.Filename,
 			"comment":      a.Comment,
 			"downloadLink": downloadLink(a.PageID, a.Filename),
+			"mediaType":    a.mediaType(),
+			"fileSize":     len(a.Data),
 		})
 	}
 
@@ -2284,7 +3015,7 @@ func (s *Server) listContentV2(w http.ResponseWriter, r *http.Request, pageType 
 				continue
 			}
 		}
-		if title != "" && p.Title != title {
+		if title != "" && !strings.EqualFold(p.Title, title) {
 			continue
 		}
 		if !wanted[p.Status()] {
@@ -2332,7 +3063,21 @@ func (s *Server) contentV2ByID(w http.ResponseWriter, r *http.Request, id, pageT
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, s.contentJSONV2(p, r.URL.Query().Get("body-format") != ""))
 
+	case http.MethodDelete:
+		// v2 moves a current page to the trash; mark never asks it to purge.
+		if p.Trashed {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + id})
+			return
+		}
+		p.Trashed = true
+		w.WriteHeader(http.StatusNoContent)
+
 	case http.MethodPut:
+		// The trash is read with its status, and is not written to.
+		if p.Trashed {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "no content with id " + id})
+			return
+		}
 		var payload struct {
 			Title    string `json:"title"`
 			Status   string `json:"status"`
@@ -2359,6 +3104,7 @@ func (s *Server) contentV2ByID(w http.ResponseWriter, r *http.Request, id, pageT
 		}
 		p.Version = payload.Version.Number
 		p.Message = payload.Version.Message
+		s.wroteTo(p.ID)
 		p.Body = payload.Body.Value
 		if payload.Title != "" {
 			p.Title = payload.Title
@@ -2409,7 +3155,7 @@ func (s *Server) createPageV2(w http.ResponseWriter, r *http.Request, pageType s
 	// check is the same one createContent makes, so a create through either
 	// API reaches the client's explainCreateFailure the same way.
 	for _, p := range s.pages {
-		if p.SpaceKey == spaceKey && p.Title == payload.Title && p.Type == pageType {
+		if p.SpaceKey == spaceKey && strings.EqualFold(p.Title, payload.Title) && p.Type == pageType {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"message": fmt.Sprintf("A page with this title already exists: %q", payload.Title),
 			})
@@ -2428,6 +3174,7 @@ func (s *Server) createPageV2(w http.ResponseWriter, r *http.Request, pageType s
 	}
 	s.pages[p.ID] = p
 	s.placeChild(p.ParentID, p.ID, "")
+	s.wroteTo(p.ID)
 	// The version has to come back. Without it the caller computes the version
 	// it is superseding from zero, and its first update is rejected as stale.
 	writeJSON(w, http.StatusOK, s.contentJSONV2(p, false))
@@ -2449,9 +3196,11 @@ func (s *Server) searchUser(w http.ResponseWriter, r *http.Request) {
 		}
 		results = append(results, map[string]any{
 			"user": map[string]any{
-				"accountId": u.AccountID,
-				"userKey":   u.UserKey,
-				"username":  u.Username,
+				"accountId":   u.AccountID,
+				"userKey":     u.UserKey,
+				"username":    u.Username,
+				"displayName": u.FullName,
+				"publicName":  u.FullName,
 			},
 		})
 	}

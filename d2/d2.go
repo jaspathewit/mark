@@ -3,31 +3,45 @@ package d2
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	stdhtml "html"
+	"io"
+	"io/fs"
+	"log/slog"
 	"math"
+	"mime"
+	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/net/html"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/chrome"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/chrome"
+	"github.com/kovetskiy/mark/v17/diagram"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/internal/fspath"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/rendercheck"
+	"github.com/rs/zerolog"
 
+	"github.com/d2lang/d2/d2ast"
 	"github.com/d2lang/d2/d2graph"
 	"github.com/d2lang/d2/d2layouts/d2dagrelayout"
+	"github.com/d2lang/d2/d2layouts/d2talalayout"
 	"github.com/d2lang/d2/d2lib"
+	"github.com/d2lang/d2/d2parser"
 	"github.com/d2lang/d2/d2renderers/d2svg"
 	"github.com/d2lang/d2/d2themes/d2themescatalog"
-	"github.com/d2lang/d2/lib/imgbundler"
-	d2log "github.com/d2lang/d2/lib/log"
 	"github.com/d2lang/d2/lib/textmeasure"
 	"github.com/d2lang/util-go/go2"
 )
@@ -36,12 +50,65 @@ import (
 // rendered or opened, rather than depict something.
 var ErrUnsafeDiagram = errors.New("diagram is not safe to publish")
 
+// errNoDocument refuses a file named by a diagram that has no document on
+// disk for the name to be relative to.
+var errNoDocument = errors.New("needs the document it was written in to be a file on disk")
+
+// errRemoteOff refuses a URL a diagram names without --d2-bundle-remote.
+var errRemoteOff = errors.New("fetching what a diagram names is off by default")
+
+// missingFile is a file the diagram names that is not there, as opposed to
+// one missing from the machine, such as the browser's own executable.
+type missingFile struct{ error }
+
+func (m missingFile) Unwrap() error { return m.error }
+
+// named marks err as a file the diagram named not being there.
+func named(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return missingFile{err}
+	}
+
+	return err
+}
+
+// fetchFailure is a remote image the diagram names that could not be had.
+type fetchFailure struct{ error }
+
+func (f fetchFailure) Unwrap() error { return f.error }
+
 var renderTimeout = 120 * time.Second
 
 // diagramPad is the margin d2 draws around a diagram. It is named because the
 // size of the picture depends on it: the drawing is the bounding box of what
 // was laid out, with this much added on every side.
 const diagramPad = 5
+
+// layouts are the engines a diagram can be laid out with, by lower-case name:
+// dagre, d2's default, and TALA.
+var layouts = map[string]d2graph.LayoutGraph{
+	"dagre": d2dagrelayout.DefaultLayout,
+	"tala":  d2talalayout.DefaultLayout,
+}
+
+// ValidateLayout refuses an engine, named in any case, that is not one of
+// layouts. Empty is each diagram's own choice, and passes.
+func ValidateLayout(engine string) error {
+	if _, ok := layouts[strings.ToLower(engine)]; ok || engine == "" {
+		return nil
+	}
+
+	return fmt.Errorf("unknown d2 layout engine %q: expected dagre or tala", engine)
+}
+
+// routerResolver gives TALA its own edge router, as d2 does; dagre keeps the
+// default.
+func routerResolver(engine string) (d2graph.RouteEdges, error) {
+	if strings.EqualFold(engine, "tala") {
+		return d2talalayout.RouteEdges, nil
+	}
+	return nil, nil
+}
 
 // renderSVG compiles a diagram and draws it, which is where both outputs start:
 // the PNG is a screenshot of this, and the SVG is this.
@@ -51,31 +118,62 @@ const diagramPad = 5
 // the rendered XML would be parsing an answer that was already given -- and
 // mermaid has to do exactly that, since its diagrams are drawn by a browser
 // rather than by a library that will say.
-func renderSVG(ctx context.Context, d2Diagram []byte) (out []byte, width, height int, err error) {
+//
+// imports is what the diagram's imports are read through. layout, when not
+// empty, is the engine every diagram is laid out with, in place of the one its
+// vars.d2-config.layout-engine names; dagre is the default. engine is the one
+// it was laid out with, in lower case, or empty when nothing was.
+func renderSVG(ctx context.Context, d2Diagram []byte, imports *importFS, layout string) (out []byte, width, height int, engine string, err error) {
 	ruler, err := textmeasure.NewRuler()
 	if err != nil {
-		return nil, 0, 0, err
-	}
-	layoutResolver := func(engine string) (d2graph.LayoutGraph, error) {
-		return d2dagrelayout.DefaultLayout, nil
-	}
-	renderOpts := &d2svg.RenderOpts{
-		Pad:     go2.Pointer(int64(diagramPad)),
-		ThemeID: &d2themescatalog.GrapeSoda.ID,
+		return nil, 0, 0, "", err
 	}
 	compileOpts := &d2lib.CompileOptions{
-		LayoutResolver: layoutResolver,
+		Pad:     go2.Pointer(int64(diagramPad)),
+		ThemeID: &d2themescatalog.GrapeSoda.ID,
+		// d2 is silent without a logger; with one, what it has to say about a
+		// diagram goes to mark's own log.
+		Logger: slog.New(zerolog.NewSlogHandler(*logctx.From(ctx))),
+		// A diagram naming an engine mark lacks, such as elk, is laid out by
+		// dagre rather than refused, so that one written for d2's own command
+		// line still publishes.
+		LayoutResolver: func(name string) (d2graph.LayoutGraph, error) {
+			if layout, ok := layouts[strings.ToLower(name)]; ok {
+				engine = strings.ToLower(name)
+				return layout, nil
+			}
+			if engine == "" {
+				logctx.From(ctx).Warn().Msgf("d2 layout engine %q is not one mark has (dagre or tala); laying the diagram out with dagre", name)
+			}
+			engine = "dagre"
+			return d2dagrelayout.DefaultLayout, nil
+		},
+		RouterResolver: routerResolver,
 		Ruler:          ruler,
+		FS:             imports,
+	}
+	if layout != "" {
+		compileOpts.Layout = &layout
 	}
 
-	diagram, _, err := d2lib.Compile(ctx, string(d2Diagram), compileOpts, renderOpts)
+	diagram, _, err := d2lib.Compile(ctx, string(d2Diagram), compileOpts)
 	if err != nil {
-		return nil, 0, 0, err
+		if imports.refused != nil {
+			return nil, 0, 0, "", importError{err: err, refused: imports.refused}
+		}
+
+		if unsafeLink(err) {
+			return nil, 0, 0, "", fmt.Errorf("%w: %w", ErrUnsafeDiagram, err)
+		}
+
+		return nil, 0, 0, "", err
 	}
 
-	out, err = d2svg.Render(diagram, renderOpts)
+	// The pad, the theme and a diagram's own d2-config scale are on the
+	// diagram's Config, which Render takes them from.
+	out, err = d2svg.RenderContext(ctx, diagram, nil)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, "", err
 	}
 
 	// Before anything is done with the drawing, because both things done with
@@ -84,44 +182,212 @@ func renderSVG(ctx context.Context, d2Diagram []byte) (out []byte, width, height
 	// publishing -- in a browser started with --no-sandbox. The SVG is uploaded
 	// whole, so the same thing is served to whoever opens the page.
 	if err := checkDrawingIsSafe(out); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, "", err
 	}
 
 	topLeft, bottomRight := diagram.BoundingBox()
+	width = bottomRight.X - topLeft.X + 2*diagramPad
+	height = bottomRight.Y - topLeft.Y + 2*diagramPad
 
-	return out,
-		bottomRight.X - topLeft.X + 2*diagramPad,
-		bottomRight.Y - topLeft.Y + 2*diagramPad,
-		nil
+	// A diagram's own d2-config scale is drawn into the SVG's size, which d2
+	// takes from it when the options leave the scale unset.
+	if diagram.Config != nil && diagram.Config.Scale != nil {
+		scale := diagram.Config.Scale
+		width = int(math.Round(float64(width) * *scale))
+		height = int(math.Round(float64(height) * *scale))
+	}
+
+	return out, width, height, engine, nil
 }
 
-func ProcessD2(title string, d2Diagram []byte, scale float64) (attachment.Attachment, error) {
-	ctx, cancel := context.WithTimeout(context.TODO(), renderTimeout)
-	ctx = d2log.WithDefault(ctx)
+// defaultScale is what a diagram is drawn at when Options leave the scale
+// zero.
+const defaultScale = 1.0
+
+// Options say how Render draws a diagram.
+type Options struct {
+	// Output is imageformat.PNG, the default when empty, or imageformat.SVG.
+	Output imageformat.Format
+
+	// Scale multiplies a PNG's pixels, or the size the page displays an SVG
+	// at. Zero is 1, as --d2-scale defaults to.
+	Scale float64
+
+	// Browser rasterises a PNG. An SVG needs none, and it may then be nil.
+	Browser *chrome.Browser
+
+	// InputPath is the document the diagram is in, which the diagram's imports
+	// and the images an SVG references are relative to; empty or "-" for none.
+	InputPath string
+
+	// Root is where InputPath is and what the diagram names is read from. The
+	// zero Root is the disk. With an fs.FS, InputPath is a path inside it,
+	// imports and local images are read through Root and held to its
+	// boundary, and the local images a PNG references are inlined too, since
+	// the browser drawing it has no file system to read them from.
+	Root attachment.Root
+
+	// BundleRemote lets a diagram inline the remote images it references, which
+	// are otherwise refused: an SVG carries them, and a PNG is drawn by a
+	// browser that loads nothing from the network.
+	BundleRemote bool
+
+	// Layout, when not empty, is the engine every diagram is laid out with,
+	// dagre or tala in any case, in place of the one a diagram's
+	// vars.d2-config.layout-engine names. Empty, that one stands, and dagre
+	// is the default.
+	Layout string
+}
+
+// Render draws a diagram as an attachment named after title, or after its
+// checksum when title is empty. A diagram that fails is a *diagram.Error.
+func Render(ctx context.Context, title string, d2Diagram []byte, options Options) (attachment.Attachment, error) {
+	if err := ValidateLayout(options.Layout); err != nil {
+		return attachment.Attachment{}, err
+	}
+
+	scale, err := rendercheck.ScaleOrDefault("d2", options.Scale, defaultScale)
+	if err != nil {
+		return attachment.Attachment{}, err
+	}
+	options.Scale = scale
+
+	switch options.Output {
+	case imageformat.PNG, "":
+		rendered, err := renderPNGAttachment(ctx, title, d2Diagram, options)
+		return rendered, classify(ctx, title, err)
+	case imageformat.SVG:
+		rendered, err := renderSVGAttachment(ctx, title, d2Diagram, options)
+		return rendered, classify(ctx, title, err)
+	default:
+		return attachment.Attachment{}, fmt.Errorf("unknown d2 output %q: expected png or svg", options.Output)
+	}
+}
+
+// classify is err as the diagram's failure, by what the diagram did and then
+// by what the browser says.
+func classify(ctx context.Context, title string, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var (
+		refusedImport importError
+		missing       missingFile
+		fetch         fetchFailure
+	)
+
+	kind := diagram.KindEngine
+
+	switch {
+	// Before importError, which carries these too.
+	case errors.As(err, &missing), errors.Is(err, errNoDocument):
+		kind = diagram.KindInvalid
+
+	case errors.Is(err, ErrUnsafeDiagram), errors.As(err, &refusedImport),
+		errors.Is(err, attachment.ErrOutsideProject), errors.Is(err, errRemoteOff):
+		kind = diagram.KindUnsafe
+
+	case isParseError(err):
+		kind = diagram.KindInvalid
+
+	default:
+		if browserKind, ok := chrome.FailureKind(err); ok {
+			kind = browserKind
+		} else if errors.As(err, &fetch) {
+			kind = diagram.KindRefused
+		}
+	}
+
+	return diagram.Wrap(ctx, diagram.D2, title, kind, err)
+}
+
+// isParseError reports whether d2 refused the diagram's source. Its compiler
+// reports what it cannot compile in the same type as what it cannot parse.
+func isParseError(err error) bool {
+	var parsed *d2parser.ParseError
+
+	return errors.As(err, &parsed)
+}
+
+// renderPNGAttachment draws a diagram as a PNG, rasterised in options.Browser.
+func renderPNGAttachment(ctx context.Context, title string, d2Diagram []byte, options Options) (attachment.Attachment, error) {
+	// Before the layout, which can take seconds, rather than after it.
+	if options.Browser == nil {
+		return attachment.Attachment{}, chrome.ErrNoBrowser
+	}
+
+	// The layout's own budget: the browser times its capture itself, so the
+	// capture is given the caller's context rather than what is left of this.
+	layoutCtx, cancel := context.WithTimeout(ctx, renderTimeout)
 	defer cancel()
 
-	out, _, _, err := renderSVG(ctx, d2Diagram)
+	doc := options.document()
+	imports := &importFS{doc: doc}
+
+	out, _, _, engine, err := renderSVG(layoutCtx, d2Diagram, imports, options.Layout)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
 
-	log.Debug().Msgf("Rendering: %q", title)
+	// The browser loads nothing from the network, so a remote image is
+	// fetched here, by the same rule and the same bundler as for an SVG, or the
+	// diagram is refused rather than drawn without it. Nor does it see the
+	// document's fs.FS, so a local image there is inlined first; on disk one
+	// is left as it always has been.
+	var remote bool
+	var images []byte
+	if doc.inFS() {
+		var local bool
+		local, remote, err = references(out, doc, options.BundleRemote)
+		if err == nil && local {
+			out, images, err = bundleLocal(doc, out)
+		}
+	} else {
+		remote, err = remoteReferences(out, options.BundleRemote)
+	}
+	if err != nil {
+		return attachment.Attachment{}, fmt.Errorf("diagram %q: %w", title, err)
+	}
+
+	if remote {
+		out, err = fetchRemoteImages(layoutCtx, out)
+		if err != nil {
+			return attachment.Attachment{}, fmt.Errorf("diagram %q: %w", title, err)
+		}
+	}
+
+	logctx.From(ctx).Debug().Msgf("Rendering: %q", title)
 	// d2 nests the diagram in an outer svg, so the inner one is what to
 	// screenshot: the outer one carries the padding.
-	pngBytes, width, height, err := chrome.PNGFromSVG(out, `document.querySelector("svg > svg")`, scale)
+	pngBytes, width, height, err := options.Browser.PNGFromSVG(ctx, out, `document.querySelector("svg > svg")`, options.Scale)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
 
 	scaleAsBytes := make([]byte, 8)
 
-	binary.LittleEndian.PutUint64(scaleAsBytes, math.Float64bits(scale))
+	binary.LittleEndian.PutUint64(scaleAsBytes, math.Float64bits(options.Scale))
 
-	d2Bytes := append(d2Diagram, scaleAsBytes...)
+	// What a diagram imports is part of what it draws, so a changed import
+	// changes the checksum; a diagram that imports nothing keeps the one it
+	// had. A fetched image can change without the source changing, so when
+	// there is one the drawing that carries it is part of what identifies the
+	// PNG too. So is every local image inlined from the document's fs.FS.
+	identity := []io.Reader{bytes.NewReader(d2Diagram), bytes.NewReader(scaleAsBytes), bytes.NewReader(imports.read), bytes.NewReader(images)}
+	// The engine changes the drawing, and --d2-layout changes it without the
+	// source changing, so an engine other than dagre, the default, is part of
+	// what identifies the PNG.
+	if engine != "" && engine != "dagre" {
+		identity = append(identity, strings.NewReader("layout:"+engine))
+	}
+	if remote {
+		identity = append(identity, bytes.NewReader(out))
+	}
 
-	checkSum, err := attachment.GetChecksum(bytes.NewReader(d2Bytes))
+	checkSum, err := attachment.GetChecksum(io.MultiReader(identity...))
 
-	log.Debug().Msgf("Checksum: %q -> %s", title, checkSum)
+	logctx.From(ctx).Debug().Msgf("Checksum: %q -> %s", title, checkSum)
 
 	if err != nil {
 		return attachment.Attachment{}, err
@@ -144,18 +410,19 @@ func ProcessD2(title string, d2Diagram []byte, scale float64) (attachment.Attach
 	}, nil
 }
 
-// ProcessD2SVG publishes a diagram as the SVG it was drawn as, rather than a
-// picture of it: one file that is sharp at any zoom and whose text stays text.
+// renderSVGAttachment publishes a diagram as the SVG it was drawn as, rather
+// than a picture of it: one file that is sharp at any zoom and whose text
+// stays text.
 //
-// scale multiplies the size the page displays it at. The file itself is the
-// same drawing whatever that is, so unlike the PNG's the scale is not part of
-// what identifies the attachment.
-func ProcessD2SVG(title string, d2Diagram []byte, inputPath string, scale float64, bundleRemote bool) (attachment.Attachment, error) {
-	ctx, cancel := context.WithTimeout(context.TODO(), renderTimeout)
-	ctx = d2log.WithDefault(ctx)
+// options.Scale multiplies the size the page displays it at. The file itself
+// is the same drawing whatever that is, so unlike the PNG's the scale is not
+// part of what identifies the attachment.
+func renderSVGAttachment(ctx context.Context, title string, d2Diagram []byte, options Options) (attachment.Attachment, error) {
+	ctx, cancel := context.WithTimeout(ctx, renderTimeout)
 	defer cancel()
 
-	out, width, height, err := renderSVG(ctx, d2Diagram)
+	doc := options.document()
+	out, width, height, _, err := renderSVG(ctx, d2Diagram, &importFS{doc: doc}, options.Layout)
 	if err != nil {
 		return attachment.Attachment{}, err
 	}
@@ -163,32 +430,31 @@ func ProcessD2SVG(title string, d2Diagram []byte, inputPath string, scale float6
 	// A PNG carries what a diagram references by being a picture of it. An SVG
 	// carries the reference itself, and Confluence serves the attachment from
 	// its own host, where a path relative to the document resolves to nothing
-	// and a remote image may be blocked. Both are inlined here, which is what
-	// d2's own --bundle does.
-	log.Debug().Msgf("Bundling what the diagram references: %q", title)
+	// and a remote image may be blocked. Both are inlined here, as d2's own
+	// --bundle does.
+	logctx.From(ctx).Debug().Msgf("Bundling what the diagram references: %q", title)
 
-	// Every reference is judged before any of them is fetched, because the
-	// bundler decides for itself what a name means: it reads an absolute path
-	// as written, joins a relative one to wherever it was told the document is,
-	// and fetches any URL with a client that follows redirects to anywhere at
-	// all. None of that is reachable through its API, so the only place to say
-	// no is here, before it is asked.
-	local, remote, err := references(out, inputPath, bundleRemote)
+	// Every reference is judged before any of them is read or fetched: a file
+	// against the document's boundary, and a URL against --d2-bundle-remote,
+	// whose fetches follow redirects to anywhere at all.
+	local, remote, err := references(out, doc, options.BundleRemote)
 	if err != nil {
 		return attachment.Attachment{}, fmt.Errorf("diagram %q: %w", title, err)
 	}
 
+	// Files first: what a server answers is written into the drawing, and
+	// only the references judged above may be read.
 	if local {
-		out, err = imgbundler.BundleLocal(ctx, bundleLogger{}, inputPath, out, false)
+		out, _, err = bundleLocal(doc, out)
 		if err != nil {
-			return attachment.Attachment{}, err
+			return attachment.Attachment{}, fmt.Errorf("diagram %q: %w", title, err)
 		}
 	}
 
 	if remote {
-		out, err = imgbundler.BundleRemote(ctx, bundleLogger{}, out, false)
+		out, err = fetchRemoteImages(ctx, out)
 		if err != nil {
-			return attachment.Attachment{}, err
+			return attachment.Attachment{}, fmt.Errorf("diagram %q: %w", title, err)
 		}
 	}
 
@@ -204,7 +470,7 @@ func ProcessD2SVG(title string, d2Diagram []byte, inputPath string, scale float6
 	// tests pin, so in practice that means a d2 upgrade that moves a line by a
 	// pixel: one re-upload, of a drawing that did change.
 	checkSum, err := attachment.GetChecksum(bytes.NewReader(out))
-	log.Debug().Msgf("Checksum: %q -> %s", title, checkSum)
+	logctx.From(ctx).Debug().Msgf("Checksum: %q -> %s", title, checkSum)
 
 	if err != nil {
 		return attachment.Attachment{}, err
@@ -221,10 +487,193 @@ func ProcessD2SVG(title string, d2Diagram []byte, inputPath string, scale float6
 		FileBytes: out,
 		Checksum:  checkSum,
 		Replace:   title,
-		Width:     displayed(width, scale),
-		Height:    displayed(height, scale),
+		Width:     displayed(width, options.Scale),
+		Height:    displayed(height, options.Scale),
 	}, nil
 }
+
+// importFS is what d2 reads a diagram's imports through. Without one d2 opens
+// any path it is given, relative to the working directory; this holds each
+// import to the boundary every other file a document names is held to, and
+// reads a relative one from the document's directory, as d2 itself does for a
+// file it is run on and as an image or icon is.
+//
+// d2 asks for nested imports through the same Open, already joined to the
+// directory of the file that imports them.
+type importFS struct {
+	doc document
+
+	// refused is the first import turned down or not found, kept because
+	// d2 passes on only its message.
+	refused error
+
+	// read is every file imported, each named and in the order d2 asked for
+	// it, for a checksum taken over the source to cover them too.
+	read []byte
+}
+
+// Open reads the whole file up front, so that what read records is what d2
+// was given.
+func (f *importFS) Open(name string) (fs.File, error) {
+	// d2 names the import in its own message, which is all it passes on.
+	if err := f.doc.check(name); err != nil {
+		err = named(err)
+		if f.refused == nil {
+			f.refused = err
+		}
+
+		return nil, err
+	}
+
+	content, err := f.doc.read(name)
+	if err != nil {
+		err = named(err)
+		if f.refused == nil && (errors.Is(err, attachment.ErrOutsideProject) || errors.Is(err, fs.ErrNotExist)) {
+			f.refused = err
+		}
+
+		return nil, err
+	}
+
+	info, err := f.doc.root.Stat(f.doc.join(name))
+	if err != nil {
+		return nil, named(err)
+	}
+
+	f.read = appendRead(f.read, name, content)
+
+	return importedFile{Reader: bytes.NewReader(content), info: info}, nil
+}
+
+// importedFile is an import already read into memory.
+type importedFile struct {
+	*bytes.Reader
+
+	info fs.FileInfo
+}
+
+func (f importedFile) Stat() (fs.FileInfo, error) { return f.info, nil }
+func (importedFile) Close() error                 { return nil }
+
+// document is the document a diagram was written in, and where the files it
+// names are read from.
+type document struct {
+	path string
+	root attachment.Root
+}
+
+func (o Options) document() document {
+	return document{path: o.InputPath, root: o.Root}
+}
+
+// inFS reports whether the document's files are in an fs.FS.
+func (d document) inFS() bool {
+	return d.root.FS() != nil
+}
+
+// check holds a file a diagram names to the document's boundary: its project
+// on disk, or its fs.FS. The error does not repeat the name: the caller says
+// what the diagram did with it.
+func (d document) check(name string) error {
+	if d.path == "" || d.path == "-" {
+		return errNoDocument
+	}
+
+	return d.root.CheckReadable(filepath.Dir(d.path), name)
+}
+
+// read reads a file a diagram names, held to the document's boundary as check
+// holds it: on disk through the directory of the boundary that holds it, so a
+// link swapped in after the check is refused rather than followed out.
+func (d document) read(name string) ([]byte, error) {
+	return d.root.ReadReference(filepath.Dir(d.path), name)
+}
+
+// join is name read relative to the document's directory. On disk an
+// absolute name is read as written; in an fs.FS check has refused one.
+func (d document) join(name string) string {
+	return fspath.Reference(filepath.Dir(d.path), name)
+}
+
+// bundleLocal inlines the local images a drawing references, which
+// references has checked. It also returns every image read, each named, for a
+// checksum taken over the source to cover them too.
+func bundleLocal(doc document, svg []byte) (out, read []byte, err error) {
+	// One pass, each image read once however often it is drawn.
+	inlined := map[string][]byte{}
+	svg = image.ReplaceAllFunc(svg, func(match []byte) []byte {
+		if err != nil {
+			return match
+		}
+
+		href := stdhtml.UnescapeString(string(image.FindSubmatch(match)[1]))
+		if strings.HasPrefix(href, "data:") || isRemote(href) {
+			return match
+		}
+
+		if done, ok := inlined[href]; ok {
+			return done
+		}
+
+		content, readErr := doc.read(href)
+		if readErr != nil {
+			err = fmt.Errorf("references %q: %w", href, named(readErr))
+			return match
+		}
+
+		read = appendRead(read, href, content)
+		inlined[href] = fmt.Appendf(nil, `<image href="data:%s;base64,%s"`,
+			imageType(href, content), base64.StdEncoding.EncodeToString(content))
+
+		return inlined[href]
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// The type is guessed from the name, so what came of it has to pass the
+	// check the drawing did.
+	if err := checkDrawingIsSafe(svg); err != nil {
+		return nil, nil, err
+	}
+
+	return svg, read, nil
+}
+
+// appendRead adds a file read for a diagram to read, named, in the form a
+// checksum taken over the source covers it in.
+func appendRead(read []byte, name string, content []byte) []byte {
+	read = fmt.Appendf(read, "%s\x00%d\x00", name, len(content))
+	return append(read, content...)
+}
+
+// imageType is the media type a local image is inlined as: by its extension,
+// or else by its content, an SVG read as XML or as bytes being an SVG all the
+// same.
+func imageType(name string, content []byte) string {
+	mimeType := mime.TypeByExtension(path.Ext(name))
+	if mimeType == "" {
+		mimeType = http.DetectContentType(content)
+	}
+
+	mimeType = strings.Replace(mimeType, "text/xml", "image/svg+xml", 1)
+	if mimeType == "application/octet-stream" && bytes.Contains(content, []byte("<svg")) {
+		mimeType = "image/svg+xml"
+	}
+
+	return mimeType
+}
+
+// importError is d2's own report of a failed compile, which says where the
+// import is written, carrying the refusal behind it: d2 passes on only the
+// refusal's message, and errors.Is needs the error itself.
+type importError struct {
+	err     error
+	refused error
+}
+
+func (e importError) Error() string   { return e.err.Error() }
+func (e importError) Unwrap() []error { return []error{e.err, e.refused} }
 
 // image matches the pictures d2 draws into an SVG, the same way d2's own
 // bundler finds them.
@@ -234,9 +683,9 @@ var image = regexp.MustCompile(`<image href="([^"]+)"`)
 // ones this run may not read.
 //
 // A file is held to the boundary an attachment is held to -- the document's own
-// directory or the one mark is running in -- because a diagram naming a file is
-// doing what a document does, and "../../../etc/id_rsa" reaches no further in
-// one than the other. It needs a document on disk to be relative to: "-" is
+// directory or the one mark is running in, or the document's fs.FS -- because a
+// diagram naming a file is doing what a document does, and "../../../etc/id_rsa"
+// reaches no further in one than the other. It needs a document on disk to be relative to: "-" is
 // d2's way of writing standard input, and reading a name against the working
 // directory instead is how a diagram compiled through the library reaches a
 // file nobody offered it.
@@ -246,7 +695,7 @@ var image = regexp.MustCompile(`<image href="([^"]+)"`)
 // it. The bundler's client follows redirects and declines nothing -- not
 // loopback, not link-local, not a cloud metadata address -- and what comes back
 // is published inside the drawing.
-func references(svg []byte, inputPath string, bundleRemote bool) (local, remote bool, err error) {
+func references(svg []byte, doc document, bundleRemote bool) (local, remote bool, err error) {
 	for _, match := range image.FindAllSubmatch(svg, -1) {
 		href := stdhtml.UnescapeString(string(match[1]))
 
@@ -255,14 +704,9 @@ func references(svg []byte, inputPath string, bundleRemote bool) (local, remote 
 			continue
 		}
 
-		if parsed, parseErr := url.Parse(href); parseErr == nil &&
-			(parsed.Scheme == "http" || parsed.Scheme == "https") {
-			if !bundleRemote {
-				return false, false, fmt.Errorf(
-					"references %q, and fetching what a diagram names is off by default: "+
-						"pass --d2-bundle-remote for documents whose diagrams you trust",
-					href,
-				)
+		if isRemote(href) {
+			if err := checkRemote(href, bundleRemote); err != nil {
+				return false, false, err
 			}
 
 			remote = true
@@ -270,21 +714,86 @@ func references(svg []byte, inputPath string, bundleRemote bool) (local, remote 
 			continue
 		}
 
-		if inputPath == "" || inputPath == "-" {
-			return false, false, fmt.Errorf(
-				"references %q, which needs the document it was written in to be a file on disk",
-				href,
-			)
-		}
-
-		if err := attachment.CheckReadable(filepath.Dir(inputPath), href); err != nil {
-			return false, false, fmt.Errorf("references %q: %w", href, err)
+		if err := doc.check(href); err != nil {
+			return false, false, fmt.Errorf("references %q: %w", href, named(err))
 		}
 
 		local = true
 	}
 
 	return local, remote, nil
+}
+
+// remoteReferences is references for a PNG: it judges only the URLs a drawing
+// names. A relative path is left alone, as it always has been for a PNG, which
+// the browser draws from a data: URL that a path resolves against to nothing.
+func remoteReferences(svg []byte, bundleRemote bool) (remote bool, err error) {
+	for _, match := range image.FindAllSubmatch(svg, -1) {
+		href := stdhtml.UnescapeString(string(match[1]))
+		if !isRemote(href) {
+			continue
+		}
+
+		if err := checkRemote(href, bundleRemote); err != nil {
+			return false, err
+		}
+
+		remote = true
+	}
+
+	return remote, nil
+}
+
+// fetchRemoteImages inlines the remote images a drawing names, and checks the
+// drawing again, since what the servers answered is now part of it.
+func fetchRemoteImages(ctx context.Context, svg []byte) ([]byte, error) {
+	out, err := bundleRemoteImages(ctx, svg)
+	if err != nil {
+		return nil, fetchFailure{err}
+	}
+
+	if err := checkDrawingIsSafe(out); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+// unsafeLinkMessage is d2's compile error for a link to a javascript:,
+// vbscript: or data: document, after the line and column it gives first.
+const unsafeLinkMessage = "link uses an unsafe URL scheme"
+
+// unsafeLink reports whether d2 refused to compile a diagram for a link that
+// would run something, which is mark's ErrUnsafeDiagram as much as anything
+// mark refuses itself.
+func unsafeLink(err error) bool {
+	var parsed *d2parser.ParseError
+	if !errors.As(err, &parsed) {
+		return false
+	}
+
+	return slices.ContainsFunc(parsed.Errors, func(e d2ast.Error) bool {
+		return strings.HasSuffix(e.Message, ": "+unsafeLinkMessage)
+	})
+}
+
+// isRemote reports whether href is an http or https URL.
+func isRemote(href string) bool {
+	parsed, err := url.Parse(href)
+
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https")
+}
+
+// checkRemote refuses a URL unless this run asked for remote bundling.
+func checkRemote(href string, bundleRemote bool) error {
+	if bundleRemote {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"references %q, and %w: pass --d2-bundle-remote for documents whose diagrams you trust",
+		href, errRemoteOff,
+	)
 }
 
 // displayed reports the size the page should show a length at, as the whole
@@ -297,7 +806,7 @@ func references(svg []byte, inputPath string, bundleRemote bool) (local, remote 
 // pixel that would publish an enormous diagram one pixel wide.
 //
 // A scale that is not a number to multiply by leaves the length alone: run
-// checks it, but ProcessD2SVG is exported and reachable without that.
+// checks it, but Render is exported and reachable without that.
 func displayed(length int, scale float64) string {
 	size := float64(length)
 	if scale > 0 && !math.IsInf(scale, 0) {
@@ -413,20 +922,4 @@ func checkAttribute(key, value string) error {
 	default:
 		return fmt.Errorf("%w: it points at a %s: address", ErrUnsafeDiagram, scheme)
 	}
-}
-
-// bundleLogger hands what d2's bundler has to say to mark's own log.
-type bundleLogger struct{}
-
-func (bundleLogger) Debug(message string) { log.Debug().Msg(message) }
-func (bundleLogger) Info(message string)  { log.Info().Msg(message) }
-func (bundleLogger) Error(message string) { log.Error().Msg(message) }
-
-// Cleanup shuts down the browser this package renders through.
-//
-// It is kept here as well as in chrome/ because the tests in this package and
-// in markdown/ call it by name, and because a caller that only knows it renders
-// diagrams should not have to know which package owns the browser.
-func Cleanup() {
-	chrome.Cleanup()
 }

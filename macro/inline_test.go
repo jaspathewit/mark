@@ -1,10 +1,11 @@
 package macro
 
 import (
+	"context"
 	"testing"
 	"text/template"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -14,7 +15,7 @@ import (
 func applyAll(t *testing.T, doc string) (string, error) {
 	t.Helper()
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	macros, rest, err := ExtractMacros("", "", []byte(doc), std.Templates)

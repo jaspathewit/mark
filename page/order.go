@@ -1,11 +1,13 @@
 package page
 
 import (
+	"context"
 	"fmt"
 	"sort"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/report"
 )
 
 // Ordered is a page a document asked to be placed at a particular position
@@ -15,6 +17,10 @@ type Ordered struct {
 	ParentID string
 	Title    string
 	Order    int
+
+	// Warnings collects what ordering could not do for the page's document;
+	// nil only logs it.
+	Warnings *report.Warnings
 }
 
 // OrderChildren arranges pages under each parent into the order their documents
@@ -30,7 +36,7 @@ type Ordered struct {
 // that reissued every move each time would fill page histories with churn and
 // make the feature unusable in CI. A run that changes nothing performs no
 // writes at all.
-func OrderChildren(api *confluence.API, dryRun bool, pages []Ordered) error {
+func OrderChildren(ctx context.Context, api *confluence.API, dryRun bool, pages []Ordered) error {
 	byParent := map[string][]Ordered{}
 	for _, p := range pages {
 		if p.ParentID == "" {
@@ -38,7 +44,7 @@ func OrderChildren(api *confluence.API, dryRun bool, pages []Ordered) error {
 			// misbehave against top-level targets, so this is left alone -- but
 			// said out loud, because a document that asked for a position and
 			// silently got none looks exactly like one that never asked.
-			log.Warn().Msgf(
+			p.Warnings.Add(report.WarningPlacement,
 				"page %q asked to be ordered %d but its parent is not known, so it is left where it is",
 				p.Title, p.Order,
 			)
@@ -55,7 +61,7 @@ func OrderChildren(api *confluence.API, dryRun bool, pages []Ordered) error {
 	sort.Strings(parents)
 
 	for _, parent := range parents {
-		if err := orderUnder(api, dryRun, parent, byParent[parent]); err != nil {
+		if err := orderUnder(ctx, api, dryRun, parent, byParent[parent]); err != nil {
 			return err
 		}
 	}
@@ -63,7 +69,7 @@ func OrderChildren(api *confluence.API, dryRun bool, pages []Ordered) error {
 	return nil
 }
 
-func orderUnder(api *confluence.API, dryRun bool, parentID string, wanted []Ordered) error {
+func orderUnder(ctx context.Context, api *confluence.API, dryRun bool, parentID string, wanted []Ordered) error {
 	if len(wanted) < 2 {
 		// A single page has nothing to be ordered against, and moving it would
 		// only disturb whatever it currently sits beside.
@@ -79,7 +85,7 @@ func orderUnder(api *confluence.API, dryRun bool, parentID string, wanted []Orde
 		return wanted[i].Title < wanted[j].Title
 	})
 
-	children, err := api.GetChildPages(parentID)
+	children, err := api.GetChildPages(ctx, parentID)
 	if err != nil {
 		return err
 	}
@@ -98,7 +104,7 @@ func orderUnder(api *confluence.API, dryRun bool, parentID string, wanted []Orde
 			// Published under a different parent than the one it is listed
 			// under, or created moments ago and not yet visible. Either way
 			// there is nothing to compare it against.
-			log.Debug().Msgf("page %q is not listed under %s; leaving its position alone", p.Title, parentID)
+			logctx.From(ctx).Debug().Msgf("page %q is not listed under %s; leaving its position alone", p.Title, parentID)
 			return nil
 		}
 		current = append(current, at)
@@ -140,17 +146,17 @@ func orderUnder(api *confluence.API, dryRun bool, parentID string, wanted []Orde
 		}
 
 		if dryRun {
-			log.Info().Msgf("page %q would be moved %s %q", wanted[i].Title, where, neighbour.Title)
+			logctx.From(ctx).Info().Msgf("page %q would be moved %s %q", wanted[i].Title, where, neighbour.Title)
 			continue
 		}
 
-		log.Info().Msgf("moving page %q %s %q", wanted[i].Title, where, neighbour.Title)
+		logctx.From(ctx).Info().Msgf("moving page %q %s %q", wanted[i].Title, where, neighbour.Title)
 
 		var err error
 		if before {
-			err = api.MoveContentBefore(wanted[i].PageID, neighbour.PageID)
+			err = api.MoveContentBefore(ctx, wanted[i].PageID, neighbour.PageID)
 		} else {
-			err = api.MoveContentAfter(wanted[i].PageID, neighbour.PageID)
+			err = api.MoveContentAfter(ctx, wanted[i].PageID, neighbour.PageID)
 		}
 		if err != nil {
 			return fmt.Errorf("unable to order page %q: %w", wanted[i].Title, err)

@@ -2,11 +2,11 @@ package transformer
 
 import (
 	"strings"
-	"unicode"
 
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/text"
+	"github.com/kovetskiy/mark/v17/internal/syntax"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/text"
 )
 
 // AnchorTransformer points same-page links at the heading ids mark actually
@@ -29,31 +29,9 @@ func NewAnchorTransformer() *AnchorTransformer {
 	return &AnchorTransformer{}
 }
 
-// AnchorKey reduces an id or a link target to what the two conventions agree
-// on: the letters and digits, in order, folded to lower case.
-//
-// Everything else is discarded rather than mapped, because the conventions do
-// not merely punctuate differently -- they disagree about which characters
-// survive at all. mark keeps "/" and "." in an id where a slug drops them, so
-// "API/v2 Guide" becomes "API/v2-Guide" one way and "apiv2-guide" the other.
-// Comparing only the alphanumerics is what makes those the same heading.
-//
-// "Letters and digits" has to mean it in every script, not just in ASCII: mark
-// keeps non-ASCII letters in an id, so an a-z test folded every heading written
-// in CJK or Cyrillic down to the empty key -- which is discarded -- and no link
-// to one could ever be matched.
-func AnchorKey(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
 // Transform implements the parser.ASTTransformer interface.
 func (t *AnchorTransformer) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
+	source := reader.Source()
 	headings := map[string]string{}
 	ambiguous := map[string]bool{}
 
@@ -62,13 +40,12 @@ func (t *AnchorTransformer) Transform(doc *ast.Document, reader text.Reader, pc 
 			return ast.WalkContinue, nil
 		}
 
-		id, ok := node.AttributeString("id")
+		value, ok := AttributeText(node, "id", source)
 		if !ok {
 			return ast.WalkContinue, nil
 		}
 
-		value := attributeString(id)
-		key := AnchorKey(value)
+		key := syntax.AnchorKey(value)
 		if key == "" {
 			return ast.WalkContinue, nil
 		}
@@ -99,7 +76,7 @@ func (t *AnchorTransformer) Transform(doc *ast.Document, reader text.Reader, pc 
 			return ast.WalkContinue, nil
 		}
 
-		target, found := strings.CutPrefix(string(link.Destination), "#")
+		target, found := strings.CutPrefix(link.Destination.Str(source), "#")
 		if !found || target == "" {
 			return ast.WalkContinue, nil
 		}
@@ -112,19 +89,19 @@ func (t *AnchorTransformer) Transform(doc *ast.Document, reader text.Reader, pc 
 			}
 		}
 
-		key := AnchorKey(target)
+		key := syntax.AnchorKey(target)
 		if ambiguous[key] {
 			return ast.WalkContinue, nil
 		}
 
 		if id, ok := headings[key]; ok {
-			link.Destination = []byte("#" + id)
+			link.Destination = SourceValue("#" + id)
 		}
 
 		return ast.WalkContinue, nil
 	})
 
-	markTargetedHeadings(doc)
+	markTargetedHeadings(doc, source)
 }
 
 // AnchorAttribute names the heading attribute that carries the anchor a link
@@ -142,7 +119,7 @@ const AnchorAttribute = "mark:anchor"
 
 // markTargetedHeadings records, on each heading, whether a link on this page
 // points at it.
-func markTargetedHeadings(doc *ast.Document) {
+func markTargetedHeadings(doc *ast.Document, source []byte) {
 	targets := map[string]bool{}
 
 	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
@@ -151,7 +128,7 @@ func markTargetedHeadings(doc *ast.Document) {
 		}
 
 		if link, ok := node.(*ast.Link); ok {
-			if target, found := strings.CutPrefix(string(link.Destination), "#"); found && target != "" {
+			if target, found := strings.CutPrefix(link.Destination.Str(source), "#"); found && target != "" {
 				targets[target] = true
 			}
 		}
@@ -168,29 +145,15 @@ func markTargetedHeadings(doc *ast.Document) {
 			return ast.WalkContinue, nil
 		}
 
-		id, ok := node.AttributeString("id")
+		value, ok := AttributeText(node, "id", source)
 		if !ok {
 			return ast.WalkContinue, nil
 		}
 
-		value := attributeString(id)
 		if targets[value] {
-			node.SetAttributeString(AnchorAttribute, []byte(value))
+			SetAttributeText(node, AnchorAttribute, value)
 		}
 
 		return ast.WalkContinue, nil
 	})
-}
-
-// attributeString renders a node attribute value, which goldmark hands back as
-// either bytes or a string depending on how it was set.
-func attributeString(value any) string {
-	switch v := value.(type) {
-	case []byte:
-		return string(v)
-	case string:
-		return v
-	default:
-		return ""
-	}
 }

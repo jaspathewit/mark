@@ -2,13 +2,15 @@ package confluence_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/confluence/confluencetest"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/confluence/confluencetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +48,7 @@ func TestCreatePageWithFolderParentIsTheV2Create(t *testing.T) {
 	folder := server.AddFolder("DOCS", "Guides", "", "page")
 	bodies := recordV2Creates(server)
 
-	page, err := api.CreatePageWithFolderParent("DOCS", "page", folder.ID, "In A Folder", "<p/>")
+	page, err := api.CreatePageWithFolderParent(context.Background(), "DOCS", "page", folder.ID, "In A Folder", "<p/>")
 	require.NoError(t, err)
 
 	require.Len(t, *bodies, 1)
@@ -58,13 +60,13 @@ func TestCreatePageWithFolderParentIsTheV2Create(t *testing.T) {
 	assert.NotContains(t, body, "type", "v2 has no content type field; the collection is the type")
 
 	assert.Equal(t, folder.ID, server.Page(page.ID).ParentID)
-	assert.Equal(t, "page", page.Type)
+	assert.Equal(t, confluence.ContentPage, page.Type)
 	assert.Equal(t, "/display/DOCS/"+page.ID, page.Links.Full, "the web UI link v2 returned")
 	assert.Equal(t, "https://tenant.example.net/wiki", page.Links.Base)
 
 	// Remembered like any other created page: finding it costs no request.
 	server.ResetRequests()
-	found, err := api.FindPage("DOCS", "In A Folder", "page")
+	found, err := api.FindPage(context.Background(), "DOCS", "In A Folder", "page")
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	assert.Equal(t, page.ID, found.ID)
@@ -80,7 +82,7 @@ func TestCreateBlogpostWithFolderParentGoesToBlogposts(t *testing.T) {
 	folder := server.AddFolder("DOCS", "Guides", "", "page")
 	bodies := recordV2Creates(server)
 
-	post, err := api.CreatePageWithFolderParent("DOCS", "blogpost", folder.ID, "News", "<p/>")
+	post, err := api.CreatePageWithFolderParent(context.Background(), "DOCS", "blogpost", folder.ID, "News", "<p/>")
 	require.NoError(t, err)
 
 	require.Len(t, *bodies, 1)
@@ -89,6 +91,6 @@ func TestCreateBlogpostWithFolderParentGoesToBlogposts(t *testing.T) {
 	assert.NotContains(t, body, "parentId")
 	assert.NotContains(t, body, "parentType")
 
-	assert.Equal(t, "blogpost", post.Type)
+	assert.Equal(t, confluence.ContentBlogPost, post.Type)
 	assert.Equal(t, "blogpost", server.Page(post.ID).Type)
 }

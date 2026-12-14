@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -15,12 +15,13 @@ import (
 // only the (empty) segment. LayoutTransformer is registered unconditionally, so
 // this affected every document.
 func TestLayoutCommentInInlineCodeIsLiteral(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	out, _, err := CompileMarkdown(
+		t.Context(),
 		[]byte("Write `<!-- ac:layout -->` to open a layout.\n"),
-		std, "test.md", types.MarkConfig{},
+		std, "test.md", Options{},
 	)
 	require.NoError(t, err)
 
@@ -32,12 +33,13 @@ func TestLayoutCommentInInlineCodeIsLiteral(t *testing.T) {
 
 // A real directive outside a code span must still be converted.
 func TestLayoutCommentOutsideCodeSpanStillConverts(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	out, _, err := CompileMarkdown(
+		t.Context(),
 		[]byte("<!-- ac:layout -->\n\nBody.\n\n<!-- ac:layout end -->\n"),
-		std, "test.md", types.MarkConfig{},
+		std, "test.md", Options{},
 	)
 	require.NoError(t, err)
 

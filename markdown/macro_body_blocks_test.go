@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,10 +31,10 @@ func TestMacroRichTextBodyClosesOutsideBlockContent(t *testing.T) {
 			src := "<!-- Macro: :m:\n     Template: " + tt.template + "\n" + tt.params +
 				"\n     Body: \"- one\\n- two\"\n-->\n\n:m:\n"
 
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
-			out, _, err := CompileMarkdown([]byte(src), std, "test.md", types.MarkConfig{})
+			out, _, err := CompileMarkdown(t.Context(), []byte(src), std, "test.md", Options{})
 			require.NoError(t, err)
 
 			assert.Contains(t, out, "<li>one</li>", "the list must be parsed as a list")
@@ -53,10 +53,10 @@ func TestColumnBodyKeepsItsMarkup(t *testing.T) {
 	src := "<!-- Macro: :m:\n     Template: ac:column\n     Width: 50%\n" +
 		"     Body: '<ac:emoticon ac:name=\"tick\"/> **done**'\n-->\n\n:m:\n"
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte(src), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(src), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, out, `<ac:emoticon ac:name="tick"/>`)

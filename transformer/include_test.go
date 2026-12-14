@@ -7,15 +7,14 @@ import (
 	"testing"
 	"text/template"
 
-	cmarkdown "github.com/kovetskiy/mark/v16/markdown"
-	ctransformer "github.com/kovetskiy/mark/v16/transformer"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/internal/goldmarktest"
+	"github.com/kovetskiy/mark/v17/markdown"
+	ctransformer "github.com/kovetskiy/mark/v17/transformer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/util"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/renderer/html"
+	"github.com/yuin/goldmark/v2/util"
 )
 
 func TestIncludeTransformer(t *testing.T) {
@@ -28,13 +27,14 @@ func TestIncludeTransformer(t *testing.T) {
 
 	transformer := ctransformer.NewIncludeTransformer("test.md", tempDir, "", template.New("test"))
 
-	gm := goldmark.New(
-		goldmark.WithParserOptions(
+	gm := goldmarktest.New(
+		goldmarktest.WithParserOptions(
 			parser.WithASTTransformers(
-				util.Prioritized(transformer, 100),
+				util.Prioritized[parser.ASTTransformer](transformer, 100),
 			),
 		),
-		goldmark.WithRendererOptions(
+		goldmarktest.WithRendererOptions(
+			html.WithExtensions(ctransformer.NewHTMLRenderer()),
 			html.WithUnsafe(),
 		),
 	)
@@ -57,7 +57,7 @@ func TestIncludeTransformerUnsafeHTML(t *testing.T) {
 
 	markdownInput := []byte("<!-- Include: raw_html.md -->")
 
-	output, _, err := cmarkdown.CompileMarkdown(markdownInput, nil, filepath.Join(tempDir, "test.md"), types.MarkConfig{
+	output, _, err := markdown.CompileMarkdown(t.Context(), markdownInput, nil, filepath.Join(tempDir, "test.md"), markdown.Options{
 		IncludePath: tempDir,
 	})
 	require.NoError(t, err)
@@ -78,9 +78,9 @@ func TestIncludeTransformerRefusesCodeItCannotMove(t *testing.T) {
 
 	transformer := ctransformer.NewIncludeTransformer("test.md", tempDir, "", template.New("test"))
 
-	gm := goldmark.New(
-		goldmark.WithParserOptions(
-			parser.WithASTTransformers(util.Prioritized(transformer, 100)),
+	gm := goldmarktest.New(
+		goldmarktest.WithParserOptions(
+			parser.WithASTTransformers(util.Prioritized[parser.ASTTransformer](transformer, 100)),
 		),
 	)
 

@@ -1,11 +1,12 @@
 package confluence_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/confluence/confluencetest"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/confluence/confluencetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,10 +45,10 @@ func TestHasChildFoldersOutsideCloudAsksNothing(t *testing.T) {
 	server.SetDataCenter()
 	page := server.AddPage("DOCS", "Gone", "page", "")
 
-	api := confluence.NewAPI(server.URL, "user", "token", false)
-	require.False(t, api.IsCloud(), "the fixture has to be identified as Data Center for this to mean anything")
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	require.False(t, mustCloud(t, api), "the fixture has to be identified as Data Center for this to mean anything")
 
-	has, err := api.HasChildFolders(page.ID)
+	has, err := api.HasChildFolders(context.Background(), page.ID)
 	require.NoError(t, err)
 	assert.False(t, has)
 	assert.Zero(t, server.CountRequests("GET", "/direct-children"),
@@ -62,18 +63,18 @@ func TestFindChildFolderOutsideCloudAsksNothing(t *testing.T) {
 	server.SetDataCenter()
 	page := server.AddPage("DOCS", "Parent", "page", "")
 
-	api := confluence.NewAPI(server.URL, "user", "token", false)
-	require.False(t, api.IsCloud(), "the fixture has to be identified as Data Center for this to mean anything")
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	require.False(t, mustCloud(t, api), "the fixture has to be identified as Data Center for this to mean anything")
 
-	folder, err := api.FindChildFolder(page.ID, "page", "Manuals")
+	folder, err := api.FindChildFolder(context.Background(), page.ID, "page", "Manuals")
 	require.NoError(t, err)
 	assert.Nil(t, folder)
 	assert.Zero(t, server.CountRequests("GET", "/direct-children"),
 		"the v2 children route is not asked outside Cloud")
 }
 
-// TestHasChildFoldersAsksWhenThePlatformIsUnidentified: IsCloud reads a target
-// it could not identify as "not Cloud", and a Cloud site on a custom domain has
+// TestHasChildFoldersAsksWhenThePlatformIsUnidentified: a target Cloud could
+// not identify is not known to be Server, and a Cloud site on a custom domain has
 // nothing else to go on. Skipping the request on that answer told --on-orphan
 // delete that a page holding folders was childless, and trashing it took the
 // folders with it. Only a target identified as Server or Data Center may skip
@@ -85,10 +86,11 @@ func TestHasChildFoldersAsksWhenThePlatformIsUnidentified(t *testing.T) {
 			page := server.AddPage("DOCS", "Gone", "page", "")
 			server.AddFolder("DOCS", "Manuals", page.ID, "page")
 
-			api := confluence.NewAPI(server.URL, "user", "token", false)
-			require.False(t, api.IsCloud(), "the platform has to go unidentified for this to mean anything")
+			api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+			_, cloudErr := api.Cloud(context.Background())
+			require.Error(t, cloudErr, "the platform has to go unidentified for this to mean anything")
 
-			has, err := api.HasChildFolders(page.ID)
+			has, err := api.HasChildFolders(context.Background(), page.ID)
 			require.NoError(t, err)
 			assert.True(t, has, "an unidentified platform is not evidence that there are no folders")
 		})
@@ -103,10 +105,11 @@ func TestFindChildFolderAsksWhenThePlatformIsUnidentified(t *testing.T) {
 	page := server.AddPage("DOCS", "Parent", "page", "")
 	server.AddFolder("DOCS", "Manuals", page.ID, "page")
 
-	api := confluence.NewAPI(server.URL, "user", "token", false)
-	require.False(t, api.IsCloud(), "the platform has to go unidentified for this to mean anything")
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	_, cloudErr := api.Cloud(context.Background())
+	require.Error(t, cloudErr, "the platform has to go unidentified for this to mean anything")
 
-	folder, err := api.FindChildFolder(page.ID, "page", "Manuals")
+	folder, err := api.FindChildFolder(context.Background(), page.ID, "page", "Manuals")
 	require.NoError(t, err)
 	require.NotNil(t, folder, "the folder beneath the page is found")
 	assert.Equal(t, "Manuals", folder.Title)

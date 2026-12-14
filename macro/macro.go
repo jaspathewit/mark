@@ -2,6 +2,7 @@ package macro
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,9 +11,10 @@ import (
 	"text/template"
 	"text/template/parse"
 
-	"github.com/kovetskiy/mark/v16/includes"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/includes"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/mdsource"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -117,7 +119,7 @@ func (macro *Macro) ApplyCollecting(
 	// judged: a macro that wraps a region of the document may perfectly well
 	// have code inside it, and refusing that would break the very macros this
 	// is protecting.
-	code := metadata.CodeRegions(content)
+	code := mdsource.CodeRegions(content)
 
 	content = replaceAllOutsideCode(
 		macro.Regexp, content, code,
@@ -331,7 +333,7 @@ func replaceCaptures(s string, groups [][]byte) string {
 func replaceAllOutsideCode(
 	re *regexp.Regexp,
 	content []byte,
-	code []metadata.Region,
+	code []mdsource.Region,
 	expand func(match []byte) []byte,
 ) []byte {
 	matches := re.FindAllIndex(content, -1)
@@ -343,7 +345,7 @@ func replaceAllOutsideCode(
 	last := 0
 
 	for _, match := range matches {
-		if metadata.InCode(code, match[0]) {
+		if mdsource.InCode(code, match[0]) {
 			continue
 		}
 
@@ -384,51 +386,32 @@ func (macro *Macro) configure(node any, groups [][]byte) any {
 	return node
 }
 
-// findDirectiveEnd returns the index of the "-->" that closes the macro
-// directive comment starting at s[0], accounting for "<!--" markers nested
-// inside the directive's own pattern, or -1 when the comment is unterminated.
-//
-// The nesting counter is what distinguishes a nested pattern marker from the
-// directive's real terminator: "<!-- Macro: <!-- ac:details -->" opens two
-// comments and so needs two "-->" before the directive is closed.
-func findDirectiveEnd(s string) int {
-	depth := 0
-	for i := 0; i+1 < len(s); {
-		switch {
-		case strings.HasPrefix(s[i:], "<!--"):
-			depth++
-			i += 4
-		case strings.HasPrefix(s[i:], "-->"):
-			depth--
-			if depth <= 0 {
-				return i
-			}
-			i += 3
-		default:
-			i++
-		}
-	}
-	return -1
-}
-
-func findNextMacroStart(s string) int {
-	offset := 0
-	for {
-		idx := strings.Index(s[offset:], "<!--")
-		if idx == -1 {
-			return -1
-		}
-		commentStart := offset + idx
-		after := s[commentStart+4:]
-		trimmed := strings.TrimLeft(after, " \t\r\n")
-		if strings.HasPrefix(trimmed, "Macro:") {
-			return commentStart
-		}
-		offset = commentStart + 4
-	}
-}
-
 func ExtractMacros(
+	base string,
+	includePath string,
+	contents []byte,
+	templates *template.Template,
+) ([]Macro, []byte, error) {
+	return ExtractMacrosIn(attachment.Root{}, base, includePath, contents, templates)
+}
+
+// ExtractMacrosIn is ExtractMacros for a document whose directory, base, is
+// in root: a macro's Template file is read as includes.LoadTemplateIn reads it.
+func ExtractMacrosIn(
+	root attachment.Root,
+	base string,
+	includePath string,
+	contents []byte,
+	templates *template.Template,
+) ([]Macro, []byte, error) {
+	return ExtractMacrosInContext(context.Background(), root, base, includePath, contents, templates)
+}
+
+// ExtractMacrosInContext is ExtractMacrosIn logging to the zerolog logger ctx
+// carries; ExtractMacrosIn logs to the global one.
+func ExtractMacrosInContext(
+	ctx context.Context,
+	root attachment.Root,
 	base string,
 	includePath string,
 	contents []byte,
@@ -444,7 +427,7 @@ func ExtractMacros(
 	// refuses to rewrite matches inside code; only this pass was missing it, so
 	// the example was hoisted out of the block, registered as a real macro, and
 	// the code block left empty.
-	codeRegions := metadata.CodeRegions(remaining)
+	codeRegions := mdsource.CodeRegions(remaining)
 
 	searchOffset := 0
 	for searchOffset < len(remaining) {
@@ -464,33 +447,12 @@ func ExtractMacros(
 			continue
 		}
 
-		if metadata.InCode(codeRegions, startIdx) {
+		if mdsource.InCode(codeRegions, startIdx) {
 			searchOffset = startIdx + 4
 			continue
 		}
 
-		// Find where this macro directive ends.
-		// If there is a subsequent macro directive, limit search before it.
-		limit := len(s)
-		nextMacroRel := findNextMacroStart(s[4:])
-		if nextMacroRel != -1 {
-			limit = 4 + nextMacroRel
-		}
-
-		// A macro whose pattern contains nested comment markers (for example
-		// "<!-- Macro: <!-- ac:details -->(...)<!-- ac:details end -->") has more
-		// than one "-->" inside the directive itself, so the terminator is found
-		// by matching nesting depth. Taking the last "-->" before the limit would
-		// swallow the document text the macro is meant to transform, since with a
-		// single macro the limit is the rest of the file.
-		relEnd := findDirectiveEnd(s[:limit])
-		if relEnd == -1 {
-			relEnd = strings.LastIndex(s[:limit], "-->")
-		}
-		if relEnd == -1 {
-			relEnd = firstEndIdx
-		}
-		endIdx := startIdx + relEnd + 3
+		endIdx := startIdx + includes.MacroDirectiveEnd(s)
 
 		rawDirective := remaining[startIdx:endIdx]
 		dir, err := ParseMacroDirective(rawDirective)
@@ -536,7 +498,7 @@ func ExtractMacros(
 
 			m.defined = definedTrees(templates, before)
 		} else {
-			m.Template, err = includes.LoadTemplate(base, includePath, dir.Template, "{{", "}}", templates)
+			m.Template, err = includes.LoadTemplateIn(root, base, includePath, dir.Template, "{{", "}}", templates)
 			if err != nil {
 				return nil, contents, fmt.Errorf("unable to load template: %w", err)
 			}
@@ -549,7 +511,7 @@ func ExtractMacros(
 
 		m.Config = dir.Config
 
-		log.Trace().
+		logctx.From(ctx).Trace().
 			Interface("vardump", map[string]any{
 				"expr":     dir.Expr,
 				"template": dir.Template,
@@ -568,7 +530,7 @@ func ExtractMacros(
 		// Every offset after the splice has moved, so the regions have to be
 		// found again rather than adjusted -- a directive removed from between
 		// two code blocks changes where both of them start.
-		codeRegions = metadata.CodeRegions(remaining)
+		codeRegions = mdsource.CodeRegions(remaining)
 	}
 
 	return extracted, remaining, nil

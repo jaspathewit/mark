@@ -1,23 +1,23 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func compileWithImgTag(t *testing.T, src string) string {
 	t.Helper()
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte(src), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(src), std, "test.md", Options{})
 	require.NoError(t, err)
 	return out
 }
@@ -96,7 +96,7 @@ func countSubstr(s, sub string) int {
 func TestHTMLImgInsideMarkupBlockIsAttached(t *testing.T) {
 	doc := imageDocument(t, "my file.png", "other.png")
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	src := "<p align=\"center\">\n" +
@@ -105,7 +105,7 @@ func TestHTMLImgInsideMarkupBlockIsAttached(t *testing.T) {
 		"  <img src=\"https://example.com/remote.png\">\n" +
 		"</p>\n"
 
-	out, attachments, err := CompileMarkdown([]byte(src), std, doc, types.MarkConfig{})
+	out, attachments, err := CompileMarkdown(t.Context(), []byte(src), std, doc, Options{})
 	require.NoError(t, err)
 	require.NoError(t, CheckWellFormed(out))
 
@@ -163,12 +163,13 @@ func TestHTMLImgInsideMarkupBlockOutsideProjectIsRefused(t *testing.T) {
 	docs := filepath.Join(root, "docs")
 	require.NoError(t, os.Mkdir(docs, 0o755))
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	_, _, err = CompileMarkdown(
+		t.Context(),
 		[]byte("<p align=\"center\">\n  <img src=\"../secret.png\">\n</p>\n"),
-		std, filepath.Join(docs, "doc.md"), types.MarkConfig{},
+		std, filepath.Join(docs, "doc.md"), Options{},
 	)
 	require.ErrorIs(t, err, attachment.ErrOutsideProject)
 }

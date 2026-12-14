@@ -4,50 +4,16 @@ import (
 	"strings"
 	"testing"
 
-	crenderer "github.com/kovetskiy/mark/v16/renderer"
+	crenderer "github.com/kovetskiy/mark/v17/renderer"
 	"github.com/stretchr/testify/assert"
-	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/v2/renderer/html"
 )
 
-func legacyBlockQuoteRenderers() []renderer.NodeRenderer {
-	return []renderer.NodeRenderer{
-		crenderer.NewConfluenceBlockQuoteRenderer(),
+func blockQuoteRenderers() []html.Extension {
+	return []html.Extension{
+		crenderer.NewConfluenceGHAlertsBlockQuoteRenderer(),
 		crenderer.NewConfluenceParagraphRenderer(),
 		crenderer.NewConfluenceTextRenderer(false),
-	}
-}
-
-// TestBlockQuoteClassification covers the legacy "> Info: ..." syntax, which is
-// what mark supported before GitHub Alerts and still supports.
-//
-// The four names are not interchangeable with the macros they produce: "warn"
-// selects Confluence's warning macro, and "note" selects note, so a mapping
-// slip shows up as the wrong colour and icon on the page rather than as an
-// error anywhere.
-func TestBlockQuoteClassification(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"info", "> Info: the build is nightly.\n", `ac:name="info"`},
-		{"note", "> Note: this is worth knowing.\n", `ac:name="note"`},
-		{"warning from warn", "> Warn: this deletes data.\n", `ac:name="warning"`},
-		{"tip", "> Tip: use the cache.\n", `ac:name="tip"`},
-		{"case insensitive", "> NOTE: shouting.\n", `ac:name="note"`},
-		{"markup around the word", "> **Note:** emphasised.\n", `ac:name="note"`},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			actual := render(t, tt.input, legacyBlockQuoteRenderers())
-			assertWellFormed(t, actual)
-
-			assert.Contains(t, actual, tt.want)
-			assert.Contains(t, actual, `<ac:parameter ac:name="icon">true</ac:parameter>`)
-			assert.Contains(t, actual, "</ac:rich-text-body></ac:structured-macro>")
-			assert.NotContains(t, actual, "<blockquote>")
-		})
 	}
 }
 
@@ -55,7 +21,7 @@ func TestBlockQuoteClassification(t *testing.T) {
 // four types: it has to stay a blockquote rather than become a macro of some
 // default kind.
 func TestBlockQuoteUnclassifiedStaysAQuote(t *testing.T) {
-	actual := render(t, "> An ordinary quotation.\n", legacyBlockQuoteRenderers())
+	actual := render(t, "> An ordinary quotation.\n", blockQuoteRenderers())
 	assertWellFormed(t, actual)
 
 	assert.Contains(t, actual, "<blockquote>")
@@ -63,13 +29,11 @@ func TestBlockQuoteUnclassifiedStaysAQuote(t *testing.T) {
 	assert.NotContains(t, actual, "ac:structured-macro")
 }
 
-// TestBlockQuoteMarkerMustOpenTheLine covers the trap this syntax used to set.
-// The classifier looked for the word anywhere in the first line, so a quotation
-// that merely mentioned one of four very common words became an admonition
-// macro -- and the author's only recourse was to reword the sentence. The
-// marker now has to open the line, which is where every documented form of it
-// is written anyway.
-func TestBlockQuoteMarkerMustOpenTheLine(t *testing.T) {
+// TestBlockQuoteProseStaysAQuote covers quotations that start with, or
+// mention, one of the words without the colon that makes it a marker. These
+// are ordinary sentences, and an author should not have to reword one to keep
+// it a quote.
+func TestBlockQuoteProseStaysAQuote(t *testing.T) {
 	prose := []struct {
 		name  string
 		input string
@@ -79,11 +43,24 @@ func TestBlockQuoteMarkerMustOpenTheLine(t *testing.T) {
 		{"note mid-sentence", "> Please note that the API changed.\n"},
 		{"tip inside multiple", "> There are multiple ways to do this.\n"},
 		{"warn inside a sentence", "> We should warn them first.\n"},
+		{"note opening a sentence", "> Note that this is a quote.\n"},
+		{"tips opening a sentence", "> Tips are welcome.\n"},
+		{"warning opening a sentence", "> Warning signs were everywhere.\n"},
+		{"word alone", "> Warn\n"},
+		{"emphasised word alone", "> **Note**\n>\n> Text.\n"},
+		{"space before the colon", "> Note : spaced.\n"},
+		{"no space after the colon", "> Note:spaced.\n"},
+		{"word in code", "> `Note:` in code.\n"},
+		{"word in a list", "> * Note: in a list.\n"},
+		{"word on the second line", "> Some text\n> Note: later.\n"},
+		{"word after code", "> `x` Note: later.\n"},
+		{"word in an image's alt text", "> ![Note:](a.png) text.\n"},
+		{"comment saying more than the word", "> <!-- Note that this is a draft -->\n> Text.\n"},
 	}
 
 	for _, tt := range prose {
 		t.Run(tt.name, func(t *testing.T) {
-			actual := render(t, tt.input, legacyBlockQuoteRenderers())
+			actual := render(t, tt.input, blockQuoteRenderers())
 			assertWellFormed(t, actual)
 
 			assert.Contains(t, actual, "<blockquote>",
@@ -93,29 +70,47 @@ func TestBlockQuoteMarkerMustOpenTheLine(t *testing.T) {
 	}
 }
 
-// TestBlockQuoteMarkerFormsStillClassify is the other half: everything the
-// syntax has always accepted has to keep working, or the fix above would be a
-// removal rather than a repair.
-func TestBlockQuoteMarkerFormsStillClassify(t *testing.T) {
+// TestBlockQuoteMarkerForms covers every way of writing the marker: the word
+// and its colon, in any case, emphasised with the colon inside or outside, or
+// alone in a comment.
+//
+// The words are not interchangeable with the macros they produce: "warn"
+// selects Confluence's yellow note macro, and "note" selects info, as GitHub's
+// [!NOTE] does, so a mapping slip shows up as the wrong colour and icon on the
+// page rather than as an error anywhere.
+func TestBlockQuoteMarkerForms(t *testing.T) {
 	forms := []struct {
 		name  string
 		input string
 		want  string
 	}{
 		{"marker with a colon and text", "> Info: the build is nightly.\n", `ac:name="info"`},
-		{"marker alone", "> Warn\n", `ac:name="warning"`},
-		{"plural with a colon", "> **NOTES:**\n>\n> One.\n", `ac:name="note"`},
+		{"note is info", "> Note: this is worth knowing.\n", `ac:name="info"`},
+		{"note from warn", "> Warn: this deletes data.\n", `ac:name="note"`},
+		{"tip", "> Tip: use the cache.\n", `ac:name="tip"`},
+		{"marker alone with its colon", "> Warn:\n>\n> Text.\n", `ac:name="note"`},
+		{"plural with a colon", "> **NOTES:**\n>\n> One.\n", `ac:name="info"`},
 		{"emphasised marker", "> **Tip:** use the cache.\n", `ac:name="tip"`},
-		{"shouting", "> NOTE: shouting.\n", `ac:name="note"`},
-		{"warning spelled out", "> Warning: this deletes data.\n", `ac:name="warning"`},
+		{"colon outside the emphasis", "> **Tip**: use the cache.\n", `ac:name="tip"`},
+		{"italic marker", "> *Caution:* hot.\n", `ac:name="warning"`},
+		{"shouting", "> NOTE: shouting.\n", `ac:name="info"`},
+		{"mixed case", "> wArNiNgS: mixed.\n", `ac:name="note"`},
+		{"warning spelled out", "> Warning: this deletes data.\n", `ac:name="note"`},
+		{"danger", "> **Danger:** this deletes data.\n", `ac:name="warning"`},
+		{"hint, its plural", "> Hints: all of them.\n", `ac:name="tip"`},
+		{"heading", "> ### Tip: a heading\n", `ac:name="tip"`},
+		{"comment", "> <!-- Tip -->\n> Text.\n", `ac:name="tip"`},
+		{"comment with a colon", "> <!-- Tip: -->\n> Text.\n", `ac:name="tip"`},
 	}
 
 	for _, tt := range forms {
 		t.Run(tt.name, func(t *testing.T) {
-			actual := render(t, tt.input, legacyBlockQuoteRenderers())
+			actual := render(t, tt.input, blockQuoteRenderers())
 			assertWellFormed(t, actual)
 
 			assert.Contains(t, actual, tt.want)
+			assert.Contains(t, actual, `<ac:parameter ac:name="icon">true</ac:parameter>`)
+			assert.NotContains(t, actual, "<blockquote>")
 		})
 	}
 }
@@ -124,7 +119,7 @@ func TestBlockQuoteMarkerFormsStillClassify(t *testing.T) {
 // classification. A quote whose second paragraph says "warning" must not be
 // reclassified by it -- the type belongs to the opening line.
 func TestBlockQuoteTypeComesFromTheFirstParagraphOnly(t *testing.T) {
-	actual := render(t, "> Info: the first line.\n>\n> A warning in the second.\n", legacyBlockQuoteRenderers())
+	actual := render(t, "> Info: the first line.\n>\n> A warning in the second.\n", blockQuoteRenderers())
 	assertWellFormed(t, actual)
 
 	assert.Contains(t, actual, `ac:name="info"`)
@@ -136,7 +131,7 @@ func TestBlockQuoteTypeComesFromTheFirstParagraphOnly(t *testing.T) {
 // rich-text body is not something the editor accepts, and the level map is what
 // keeps that from happening.
 func TestBlockQuoteNestedStaysAQuote(t *testing.T) {
-	actual := render(t, "> Note: the outer one.\n>\n> > The inner one.\n", legacyBlockQuoteRenderers())
+	actual := render(t, "> Note: the outer one.\n>\n> > The inner one.\n", blockQuoteRenderers())
 	assertWellFormed(t, actual)
 
 	assert.Equal(t, 1, strings.Count(actual, "<ac:structured-macro"),

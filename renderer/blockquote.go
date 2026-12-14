@@ -1,37 +1,13 @@
 package renderer
 
 import (
-	"fmt"
-	"regexp"
 	"strings"
 
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/renderer"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/util"
+	"github.com/kovetskiy/mark/v17/internal/htmlblock"
+	"github.com/kovetskiy/mark/v17/internal/syntax"
+	ctransformer "github.com/kovetskiy/mark/v17/transformer"
+	"github.com/yuin/goldmark/v2/ast"
 )
-
-type ConfluenceBlockQuoteRenderer struct {
-	html.Config
-	LevelMap BlockQuoteLevelMap
-}
-
-// NewConfluenceBlockQuoteRenderer creates a new instance of the ConfluenceBlockQuoteRenderer.
-func NewConfluenceBlockQuoteRenderer(opts ...html.Option) renderer.NodeRenderer {
-	r := &ConfluenceBlockQuoteRenderer{
-		Config:   html.NewConfig(),
-		LevelMap: nil,
-	}
-	for _, opt := range opts {
-		opt.SetHTMLOption(&r.Config)
-	}
-	return r
-}
-
-// RegisterFuncs implements NodeRenderer.RegisterFuncs .
-func (r *ConfluenceBlockQuoteRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
-	reg.Register(ast.KindBlockquote, r.renderBlockQuote)
-}
 
 type BlockQuoteLevelMap map[ast.Node]int
 
@@ -39,123 +15,71 @@ func (m BlockQuoteLevelMap) Level(node ast.Node) int {
 	return m[node]
 }
 
-type BlockQuoteClassifier struct {
-	patternMap map[string]*regexp.Regexp
+// ClassifyBlockQuote returns the AdmonitionType of a blockquote's first line
+// in the colon syntax: an admonition word and a colon, "Info: text", or a
+// comment holding only the word. GitHub Alerts ([!NOTE], [!TIP], etc.) are
+// handled by the GitHub Alerts transformer instead.
+func ClassifyBlockQuote(line string) AdmonitionType {
+	return admonitionType(syntax.AdmonitionWord(line))
 }
 
-// blockQuoteMarker matches a line that opens with an admonition marker.
-//
-// Anchored, and requiring the marker to end on a word boundary, because the
-// unanchored version this replaces matched the word anywhere in the line:
-// "Information about pricing is below." became an info macro and "Please note
-// that the API changed." became a note, since `info` and `note` are substrings
-// of both. Four of the commonest words in English documentation silently
-// rewrote the paragraphs that used them, and the author's only recourse was to
-// reword the sentence.
-//
-// Everything the documented syntax allows still matches -- "Info: text",
-// "**Note:** text", "NOTES:", a bare "Warn" -- because the marker is written
-// at the front of the line in every one of them. Emphasis is not in the text
-// this sees, goldmark having already made a node of it, so "**Warn**" arrives
-// as "Warn".
-var blockQuoteMarker = regexp.MustCompile(
-	`^(?i)(info|infos|note|notes|warn|warns|warning|warnings|tip|tips)\b[[:punct:]]*(\s|$)`,
-)
-
-func LegacyBlockQuoteClassifier() BlockQuoteClassifier {
-	return BlockQuoteClassifier{
-		patternMap: map[string]*regexp.Regexp{
-			"info": regexp.MustCompile(`(?i)^info`),
-			"note": regexp.MustCompile(`(?i)^note`),
-			"warn": regexp.MustCompile(`(?i)^warn`),
-			"tip":  regexp.MustCompile(`(?i)^tip`),
-		},
-	}
-}
-
-// markerOf returns the admonition marker a line opens with, or "" if the line
-// is ordinary prose.
-//
-// The comment form is stripped first: "<!-- Info -->" is a marker written in a
-// way that keeps it out of the rendered page, and testdata/quotes.md has
-// carried one since long before this was written.
-func markerOf(literal string) string {
-	marker := strings.TrimSpace(literal)
-	marker = strings.TrimPrefix(marker, "<!--")
-	marker = strings.TrimSuffix(marker, "-->")
-	marker = strings.TrimSpace(marker)
-
-	found := blockQuoteMarker.FindString(marker)
-	if found == "" {
-		return ""
-	}
-
-	return found
-}
-
-// ClassifyingBlockQuote compares a string against a set of patterns and returns its AdmonitionType
-// Note: GitHub Alerts ([!NOTE], [!TIP], etc.) are now handled by the superior transformer approach
-// in the GitHub Alerts extension, not by this legacy blockquote renderer
-func (classifier BlockQuoteClassifier) ClassifyingBlockQuote(literal string) AdmonitionType {
-
-	marker := markerOf(literal)
-	if marker == "" {
-		return AdmonitionNone
-	}
-
-	var t = AdmonitionNone
-	switch {
-	case classifier.patternMap["info"].MatchString(marker):
-		t = AdmonitionInfo
-	case classifier.patternMap["note"].MatchString(marker):
-		t = AdmonitionNote
-	case classifier.patternMap["warn"].MatchString(marker):
-		t = AdmonitionWarning
-	case classifier.patternMap["tip"].MatchString(marker):
-		t = AdmonitionTip
-	}
-	return t
-}
-
-// ParseBlockQuoteType parses the first line of a blockquote and returns its type
-// Note: This legacy function only handles traditional "info:", "note:", etc. syntax
-// GitHub Alerts ([!NOTE], [!TIP], etc.) are handled by the GitHub Alerts transformer
+// ParseBlockQuoteType returns the type of a blockquote in the colon syntax,
+// read off its first line: the first line of its opening paragraph or
+// heading, emphasis included, or the first line of an opening HTML block.
+// GitHub alerts ("> [!NOTE]") are recognised by the GitHub Alerts transformer
+// instead.
 func ParseBlockQuoteType(node ast.Node, source []byte) AdmonitionType {
-	var t = AdmonitionNone
-	var legacyClassifier = LegacyBlockQuoteClassifier()
-
-	countParagraphs := 0
-	_ = ast.Walk(node, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
-
-		if node.Kind() == ast.KindParagraph && entering {
-			countParagraphs += 1
+	switch first := node.FirstChild().(type) {
+	case nil:
+		return AdmonitionNone
+	case *ast.HTMLBlock:
+		lines := htmlblock.Lines(first, source)
+		if len(lines) == 0 {
+			return AdmonitionNone
 		}
-		// Type of block quote should be defined on the first blockquote line
-		if countParagraphs < 2 && entering {
-			if node.Kind() == ast.KindText {
-				n := node.(*ast.Text)
-				t = legacyClassifier.ClassifyingBlockQuote(string(n.Value(source)))
-				countParagraphs += 1
-			}
-			if node.Kind() == ast.KindHTMLBlock {
-
-				n := node.(*ast.HTMLBlock)
-				for i := 0; i < n.BaseBlock.Lines().Len(); i++ {
-					line := n.BaseBlock.Lines().At(i)
-					t = legacyClassifier.ClassifyingBlockQuote(string(line.Value(source)))
-					if t != AdmonitionNone {
-						break
-					}
-				}
-				countParagraphs += 1
-			}
-		} else if countParagraphs > 1 && entering {
-			return ast.WalkStop, nil
+		return ClassifyBlockQuote(lines[0].Str(source))
+	default:
+		switch first.Kind() {
+		case ast.KindParagraph, ast.KindHeading, ctransformer.KindTextBlock:
+			var line strings.Builder
+			firstLine(first, source, &line)
+			return ClassifyBlockQuote(line.String())
 		}
-		return ast.WalkContinue, nil
-	})
+	}
 
-	return t
+	return AdmonitionNone
+}
+
+// opaque stands in the first line for inline content whose text is not read
+// as words -- code, an image's alt text, storage format -- so that a marker
+// after it does not open the line.
+const opaque = "\uFFFC"
+
+// firstLine writes the text of node's inline content up to its first line
+// break, and reports whether it reached one.
+func firstLine(node ast.Node, source []byte, line *strings.Builder) bool {
+	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+		switch n := child.(type) {
+		case *ast.CodeSpan, *ast.Image:
+			line.WriteString(opaque)
+		case *ast.Text:
+			line.WriteString(n.Value.Str(source))
+			if n.SoftLineBreak() || n.HardLineBreak() {
+				return true
+			}
+		case *ctransformer.String:
+			if n.Code {
+				line.WriteString(opaque)
+			} else {
+				line.Write(n.Value)
+			}
+		default:
+			if firstLine(child, source, line) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GenerateBlockQuoteLevel walks a given node and returns a map of blockquote levels
@@ -180,42 +104,4 @@ func GenerateBlockQuoteLevel(someNode ast.Node) BlockQuoteLevelMap {
 		return ast.WalkContinue, nil
 	})
 	return blockQuoteLevelMap
-}
-
-// renderBlockQuote will render a BlockQuote
-func (r *ConfluenceBlockQuoteRenderer) renderBlockQuote(writer util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
-	// Initialize BlockQuote level map
-	if r.LevelMap == nil {
-		r.LevelMap = GenerateBlockQuoteLevel(node)
-	}
-
-	quoteType := ParseBlockQuoteType(node, source)
-	quoteLevel := r.LevelMap.Level(node)
-
-	if quoteLevel == 0 && entering && quoteType != AdmonitionNone {
-		prefix := fmt.Sprintf("<ac:structured-macro ac:name=\"%s\"><ac:parameter ac:name=\"icon\">true</ac:parameter><ac:rich-text-body>\n", quoteType)
-		if _, err := writer.Write([]byte(prefix)); err != nil {
-			return ast.WalkStop, err
-		}
-		return ast.WalkContinue, nil
-	}
-	if quoteLevel == 0 && !entering && quoteType != AdmonitionNone {
-		suffix := "</ac:rich-text-body></ac:structured-macro>\n"
-		if _, err := writer.Write([]byte(suffix)); err != nil {
-			return ast.WalkStop, err
-		}
-		return ast.WalkContinue, nil
-	}
-	if entering {
-		if node.Attributes() != nil {
-			_, _ = writer.WriteString("<blockquote")
-			html.RenderAttributes(writer, node, html.BlockquoteAttributeFilter)
-			_ = writer.WriteByte('>')
-		} else {
-			_, _ = writer.WriteString("<blockquote>\n")
-		}
-	} else {
-		_, _ = writer.WriteString("</blockquote>\n")
-	}
-	return ast.WalkContinue, nil
 }

@@ -1,15 +1,15 @@
-package mark
+package markdown
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -18,7 +18,7 @@ import (
 
 // nameOnly is macroFileName for the tests that look only at the name.
 func nameOnly(base string) func(string) string {
-	resolve := macroFileName(base)
+	resolve := macroFileName(attachment.Root{}, base)
 
 	return func(value string) string {
 		name, _ := resolve(value)
@@ -30,7 +30,7 @@ func nameOnly(base string) func(string) string {
 // TestMacroFileNameSaysWhetherTheValueIsAFile: the decision is made once, from
 // the value as written, and handed on with the name.
 func TestMacroFileNameSaysWhetherTheValueIsAFile(t *testing.T) {
-	resolve := macroFileName(t.TempDir())
+	resolve := macroFileName(attachment.Root{}, t.TempDir())
 
 	for value, want := range map[string]struct {
 		name   string
@@ -208,7 +208,7 @@ const widthMacroForTest = `<!-- Macro: \!\[.*\]\((.+)\)\<\!\-\- width=(.*) \-\-\
 func compileWidthMacro(t *testing.T, dir, value string) (string, []attachment.Attachment, string) {
 	t.Helper()
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	var logged bytes.Buffer
@@ -218,7 +218,7 @@ func compileWidthMacro(t *testing.T, dir, value string) (string, []attachment.At
 
 	source := widthMacroForTest + "\n![A](" + value + ")<!-- width=10 -->\n"
 
-	html, attached, err := CompileMarkdown([]byte(source), std, filepath.Join(dir, "doc.md"), types.MarkConfig{})
+	html, attached, err := CompileMarkdown(t.Context(), []byte(source), std, filepath.Join(dir, "doc.md"), Options{})
 	require.NoError(t, err)
 
 	return html, attached, logged.String()

@@ -1,11 +1,11 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -13,10 +13,10 @@ import (
 func compileAnchorDoc(t *testing.T, src string) string {
 	t.Helper()
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte(src), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(src), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	return out

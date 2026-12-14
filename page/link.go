@@ -1,23 +1,31 @@
 package page
 
 import (
-	"encoding/base64"
-	"encoding/binary"
+	"context"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/kovetskiy/mark/v16/renderer"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/mdsource"
+	"github.com/kovetskiy/mark/v17/internal/syntax"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/report"
 )
+
+// LinkFiles is where a relative link's target is looked for and read.
+// attachment.Root is one.
+type LinkFiles interface {
+	Stat(name string) (fs.FileInfo, error)
+	ReadFile(name string) ([]byte, error)
+}
 
 type markdownLink struct {
 	full     string
@@ -28,21 +36,41 @@ type markdownLink struct {
 // LinkResolver resolves one link target at a time, for a caller walking a
 // parsed document rather than scanning its text.
 type LinkResolver struct {
-	API                      *confluence.API
-	Base                     string
-	SpaceForLinks            string
-	TitleFromH1              bool
-	TitleFromFilename        bool
-	Parents                  []string
-	TitleAppendGeneratedHash bool
-	FrontMatterEnabled       bool
+	API  *confluence.API
+	Base string
 
-	// SearchDirs are tried after Base, and exist for links written inside an
-	// included fragment. Such a link is written from where the fragment lives,
-	// not from where it is included, so the fragment's own directory has to be
-	// among the places looked. Base is always tried first, so a document's own
-	// links keep their meaning.
+	// Extract reads a linked document's metadata, so that it is titled and
+	// placed as publishing it would. Its Space is where a link to a document
+	// that names no space looks; Filename is the linked file's own.
+	Extract metadata.ExtractOptions
+
+	// ReadMeta, when set, reads a linked document's metadata in place of
+	// metadata.ExtractMeta, and is given Extract with Filename set. It is for a
+	// caller whose documents take their title or parents from more than their
+	// own headers -- from where they sit, under --parents-from-path -- so that a
+	// link names the page the linked document is published as.
+	ReadMeta func(markdown []byte, opts metadata.ExtractOptions) (*metadata.Meta, []byte, error)
+
+	// SearchDirs are tried after Base, in order, and exist for links written
+	// somewhere other than beside the document. A link inside an included
+	// fragment is written from where the fragment lives, so the fragment's
+	// directory is among them; so is the source tree a staged document was
+	// copied from. Base is always tried first, so a document's own links keep
+	// their meaning.
 	SearchDirs []string
+
+	// CheckOnlyDirs are tried after SearchDirs, for the internal check alone.
+	// A file found only there is enough for the link to pass the check, but
+	// the link is left as written: what page that file publishes as is not
+	// known from it -- a staging build may give it the headers it lacks, or a
+	// title other than one derived from its name -- so it is not rewritten to
+	// a page guessed from it.
+	CheckOnlyDirs []string
+
+	// Offline says there is no Confluence to ask. A relative link to another
+	// document is checked against the files alone and left as written, and an
+	// ac: link, which only Confluence can answer, fails the confluence check.
+	Offline bool
 
 	// Checker decides how much is verified. Nil checks nothing.
 	Checker *LinkChecker
@@ -55,6 +83,23 @@ type LinkResolver struct {
 	// anything a second time -- a dry run, or the second pass itself -- so a
 	// link to a page that is not there is reported rather than waited on.
 	Deferrals *Deferrals
+
+	// Warnings collects a link that does not resolve and that nothing is
+	// going to publish, when that is a warning rather than a failure of the
+	// check; nil only logs it.
+	Warnings *report.Warnings
+
+	// Files is where a linked document is looked for and read, by the path
+	// joined from Base or a SearchDirs entry; nil is the local disk. A caller
+	// whose documents are not all files on disk -- a run handed some from
+	// memory -- answers for them here.
+	Files LinkFiles
+
+	// Publishes says whether a file is one the run publishes, which is a
+	// document whatever its name: a link to it is read for its title as any
+	// document's is, so a .rst published with --files is a page. Nil knows
+	// of none, and a file that is not Markdown is a page only if it says so.
+	Publishes func(file string) bool
 
 	// broken collects the links that failed a check, rather than the first one
 	// stopping the file. Reporting one at a time would mean fixing a link,
@@ -80,39 +125,30 @@ func (r *LinkResolver) note(format string, args ...any) {
 	r.broken = append(r.broken, fmt.Sprintf(format, args...))
 }
 
-// NewLinkResolver builds a resolver for the document at base.
+// NewLinkResolver builds a resolver for the document at base, reading linked
+// documents with extract.
 //
-// A link with no space of its own is resolved in the document's own space,
-// which is what a relative link between two files in one repository means.
+// With no extract.Space, a link with no space of its own is resolved in the
+// document's own space, which is what a relative link between two files in
+// one repository means.
 func NewLinkResolver(
 	api *confluence.API,
 	meta *metadata.Meta,
 	base string,
-	spaceFromCli string,
-	titleFromH1 bool,
-	titleFromFilename bool,
-	parents []string,
-	titleAppendGeneratedHash bool,
-	frontMatterEnabled bool,
+	extract metadata.ExtractOptions,
 	checker *LinkChecker,
 	searchDirs []string,
 ) *LinkResolver {
-	spaceForLinks := spaceFromCli
-	if spaceForLinks == "" && meta != nil {
-		spaceForLinks = meta.Space
+	if extract.Space == "" && meta != nil {
+		extract.Space = meta.Space
 	}
 
 	return &LinkResolver{
-		API:                      api,
-		Base:                     base,
-		SpaceForLinks:            spaceForLinks,
-		TitleFromH1:              titleFromH1,
-		TitleFromFilename:        titleFromFilename,
-		Parents:                  parents,
-		TitleAppendGeneratedHash: titleAppendGeneratedHash,
-		FrontMatterEnabled:       frontMatterEnabled,
-		Checker:                  checker,
-		SearchDirs:               searchDirs,
+		API:        api,
+		Base:       base,
+		Extract:    extract,
+		Checker:    checker,
+		SearchDirs: searchDirs,
 	}
 }
 
@@ -123,7 +159,7 @@ func NewLinkResolver(
 // The text is the words between the brackets, which an ac: link with nothing
 // after the colon uses as the page title -- the [Some Page](ac:) form. It is
 // wanted for that alone; nothing else looks at it.
-func (r *LinkResolver) Resolve(target, text string) (string, error) {
+func (r *LinkResolver) Resolve(ctx context.Context, target, text string) (string, error) {
 	if r == nil || r.API == nil || target == "" {
 		return "", nil
 	}
@@ -131,7 +167,13 @@ func (r *LinkResolver) Resolve(target, text string) (string, error) {
 	// A link somewhere else entirely. It is left as written either way; asked
 	// whether it answers only when external links are being checked.
 	if strings.Contains(target, "://") {
-		if err := r.Checker.CheckExternal(target); err != nil {
+		if err := r.Checker.CheckExternal(ctx, target); err != nil {
+			// The run was stopped, which is not something wrong with the
+			// link: the file stops here, as at its next request.
+			if ctx.Err() != nil {
+				return "", err
+			}
+
 			r.note("%s: %s", target, err)
 		}
 
@@ -154,14 +196,36 @@ func (r *LinkResolver) Resolve(target, text string) (string, error) {
 
 	filename, hash, _ := strings.Cut(target, "#")
 
+	// Offline, the file is still found and read, which is the whole of the
+	// internal check; only the page lookup is skipped.
+	api := r.API
+	if r.Offline {
+		api = nil
+	}
+
 	resolved, why, err := resolveLink(
-		r.API, append([]string{r.Base}, r.SearchDirs...),
+		ctx,
+		api, append([]string{r.Base}, r.SearchDirs...),
 		markdownLink{full: target, filename: filename, hash: hash},
-		r.SpaceForLinks, r.TitleFromH1, r.TitleFromFilename,
-		r.Parents, r.TitleAppendGeneratedHash, r.FrontMatterEnabled,
+		r.Extract,
+		r.ReadMeta,
+		r.Files,
+		r.Publishes,
 	)
 	if err != nil {
 		return "", fmt.Errorf("resolve link %q: %w", target, err)
+	}
+
+	if why != nil && why.noFile && len(r.CheckOnlyDirs) > 0 {
+		if found, absent := findLinkTarget(ctx, attachment.Root{}, r.CheckOnlyDirs, filename); absent == nil {
+			// Passes the check, and is still a relative path no page can
+			// follow, so it is said in the report rather than only logged.
+			r.Warnings.Add(report.WarningSourceOnlyLink,
+				"link %q names %s, which only the source tree holds: it is left as written, and leads nowhere in Confluence",
+				target, found)
+
+			return "", nil
+		}
 	}
 
 	if why != nil {
@@ -175,12 +239,12 @@ func (r *LinkResolver) Resolve(target, text string) (string, error) {
 			// The page is not there yet, and this run is about to create it.
 			// Saying so now would be complaining about something that has not
 			// finished happening.
-			log.Debug().Msgf("link %q waits for %s", target, why.reason)
+			logctx.From(ctx).Debug().Msgf("link %q waits for %s", target, why.reason)
 			r.Deferrals.Note(r.SourceFile)
 
 		case r.checking():
 			// Nothing more is going to publish it.
-			log.Warn().Msgf("link %q does not resolve: %s", target, why.reason)
+			r.Warnings.Add(report.WarningUnresolvedLink, "link %q does not resolve: %s", target, why.reason)
 		}
 	}
 
@@ -205,7 +269,7 @@ func (r *LinkResolver) checkConfluenceLink(target, text string) error {
 		return nil
 	}
 
-	title, _ := renderer.SplitPageAnchor(strings.TrimPrefix(target, confluenceLinkPrefix))
+	title, _ := syntax.SplitPageAnchor(strings.TrimPrefix(target, confluenceLinkPrefix))
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = strings.TrimSpace(text)
@@ -213,6 +277,12 @@ func (r *LinkResolver) checkConfluenceLink(target, text string) error {
 
 	if title == "" {
 		r.note("link %q does not resolve: it names no page", target)
+
+		return nil
+	}
+
+	if r.Offline {
+		r.note("link %q cannot be checked: there is no Confluence to look page %q up in", target, title)
 
 		return nil
 	}
@@ -228,7 +298,7 @@ func (r *LinkResolver) checkConfluenceLink(target, text string) error {
 		source = r.Base
 	}
 
-	r.Checker.NotePage(r.SpaceForLinks, title, source)
+	r.Checker.NotePage(r.Extract.Space, title, source)
 
 	return nil
 }
@@ -243,6 +313,10 @@ func (r *LinkResolver) checkConfluenceLink(target, text string) error {
 type unresolved struct {
 	reason    string
 	transient bool
+
+	// noFile marks a link that names no file in any directory looked in, the
+	// one cause a file elsewhere -- in LinkResolver.CheckOnlyDirs -- answers.
+	noFile bool
 }
 
 // resolveLink reports the Confluence link a target should become.
@@ -252,49 +326,79 @@ type unresolved struct {
 // the time an unresolvable link is left as written, which is what mark has
 // always done.
 func resolveLink(
+	ctx context.Context,
 	api *confluence.API,
 	bases []string,
 	link markdownLink,
-	spaceForLinks string,
-	titleFromH1 bool,
-	titleFromFilename bool,
-	parents []string,
-	titleAppendGeneratedHash bool,
-	frontMatterEnabled bool,
+	opts metadata.ExtractOptions,
+	readMeta func([]byte, metadata.ExtractOptions) (*metadata.Meta, []byte, error),
+	files LinkFiles,
+	publishes func(file string) bool,
 ) (string, *unresolved, error) {
 	var result string
 
+	if files == nil {
+		files = attachment.Root{}
+	}
+
+	if readMeta == nil {
+		readMeta = metadata.ExtractMeta
+	}
+
 	if len(link.filename) > 0 {
-		filepath, why := findLinkTarget(bases, link.filename)
+		found, why := findLinkTarget(ctx, files, bases, link.filename)
 		if why != nil {
 			return "", why, nil
 		}
 
-		linkContents, err := os.ReadFile(filepath)
+		// A script or data file is no document whatever its content sniffs as,
+		// and reading its headers would title it and look it up as a page --
+		// unless the run publishes it, or it declares a title and has a space.
+		if filepath.Ext(found) != "" && !syntax.IsMarkdownFile(found) &&
+			(publishes == nil || !publishes(found)) {
+			// One that cannot be read is no document mark publishes either,
+			// and is not worth stopping the run for.
+			published, err := declaresPage(files, found, opts)
+			if err != nil {
+				logctx.From(ctx).Debug().Err(err).Msgf("Ignoring link to file %q: it cannot be read", found)
+
+				return "", nil, nil
+			}
+
+			if !published {
+				logctx.From(ctx).Debug().Msgf("Ignoring link to file %q: not a Markdown file", found)
+
+				return "", nil, nil
+			}
+		}
+
+		linkContents, err := files.ReadFile(found)
 		if err != nil {
-			return "", nil, fmt.Errorf("read file %s: %w", filepath, err)
+			return "", nil, fmt.Errorf("read file %s: %w", found, err)
 		}
 
 		contentType := http.DetectContentType(linkContents)
 		// Check if the MIME type starts with "text/"
 		if !strings.HasPrefix(contentType, "text/") {
-			log.Debug().Msgf("Ignoring link to file %q: detected content type %v", filepath, contentType)
+			logctx.From(ctx).Debug().Msgf("Ignoring link to file %q: detected content type %v", found, contentType)
 			return "", &unresolved{reason: fmt.Sprintf("it is not a text file (%s)", contentType)}, nil
 		}
 
 		// Read the way the document is read when it is published, BOM
 		// and all: its headers are what the link is rewritten from.
-		linkContents = metadata.NormalizeSource(linkContents)
+		linkContents = mdsource.Normalize(linkContents)
 
-		// This helps to determine if found link points to file that's
-		// not markdown or have mark required metadata
-		linkMeta, linkBody, err := metadata.ExtractMeta(linkContents, spaceForLinks, titleFromH1, titleFromFilename, filepath, parents, titleAppendGeneratedHash, "", frontMatterEnabled)
+		// The headers say whether the file is a document mark publishes,
+		// and as which page.
+		opts.Filename = found
+		opts.Context = ctx
+		linkMeta, linkBody, err := readMeta(linkContents, opts)
 		if err != nil {
-			log.Error().
+			logctx.From(ctx).Error().
 				Err(err).
 				Msgf(
 					"unable to extract metadata from %q; ignoring the relative link",
-					filepath,
+					found,
 				)
 
 			return "", &unresolved{reason: "its metadata could not be read"}, nil
@@ -304,7 +408,7 @@ func resolveLink(
 			return "", &unresolved{reason: "it has no mark metadata, so it is never published"}, nil
 		}
 
-		log.Trace().
+		logctx.From(ctx).Trace().
 			Msgf(
 				"extracted metadata: space=%s title=%s",
 				linkMeta.Space,
@@ -318,9 +422,15 @@ func resolveLink(
 			return "", &unresolved{reason: "it has no title, so it is never published"}, nil
 		}
 
-		result, err = getConfluenceLink(api, linkMeta.Space, linkMeta.Title)
+		// No Confluence to ask: the file is a document that publishes, which
+		// is all the check needs, and the link is left as written.
+		if api == nil {
+			return "", nil, nil
+		}
+
+		result, err = getConfluenceLink(ctx, api, linkMeta.Space, linkMeta.Title)
 		if err != nil {
-			return "", nil, fmt.Errorf("find confluence page (file=%s, space=%s, title=%s): %w", filepath, linkMeta.Space, linkMeta.Title, err)
+			return "", nil, fmt.Errorf("find confluence page (file=%s, space=%s, title=%s): %w", found, linkMeta.Space, linkMeta.Title, err)
 		}
 
 		if result == "" {
@@ -346,7 +456,7 @@ func resolveLink(
 		//
 		// Only within one space: an ri:page with no ri:space-key means this
 		// space, while the URL carries its own space in it.
-		if link.hash != "" && linkMeta.Space == spaceForLinks {
+		if link.hash != "" && linkMeta.Space == opts.Space {
 			if anchor := headingAnchor(linkBody, link.hash); anchor != "" {
 				return "ac:" + linkMeta.Title + "#" + anchor, nil, nil
 			}
@@ -369,7 +479,7 @@ func resolveLink(
 // browser would read the URL a destination is: "my%20page.md" is how VS Code and
 // GitHub spell "my page.md". As written comes first so that a file whose name
 // really contains a "%" still resolves to itself.
-func findLinkTarget(bases []string, name string) (string, *unresolved) {
+func findLinkTarget(ctx context.Context, files LinkFiles, bases []string, name string) (string, *unresolved) {
 	var directory bool
 
 	names := []string{name}
@@ -381,8 +491,8 @@ func findLinkTarget(bases []string, name string) (string, *unresolved) {
 		for _, n := range names {
 			candidate := filepath.Join(base, n)
 
-			log.Trace().Msgf("filepath: %s", candidate)
-			stat, err := os.Stat(candidate)
+			logctx.From(ctx).Trace().Msgf("filepath: %s", candidate)
+			stat, err := files.Stat(candidate)
 			if err != nil {
 				// Not a file on disk here, or unreadable. Swallowing err is
 				// deliberate: the next candidate may have it, and if none does
@@ -400,28 +510,29 @@ func findLinkTarget(bases []string, name string) (string, *unresolved) {
 	}
 
 	if directory {
-		return "", &unresolved{reason: "it is a directory, not a document"}
+		return "", &unresolved{reason: "it is a directory, not a document", noFile: true}
 	}
 
-	return "", &unresolved{reason: "there is no such file"}
+	return "", &unresolved{reason: "there is no such file", noFile: true}
 }
 
 // getConfluenceLink builds a stable Confluence tiny link for the given page or blog post.
 // Tiny links use the format {baseURL}/x/{encodedPageID} and are immune to
 // Cloud-specific URL variations like /ex/confluence/<cloudId>/wiki/...
 func getConfluenceLink(
+	ctx context.Context,
 	api *confluence.API,
 	space, title string,
 ) (string, error) {
 	// Try to find as a page first
-	page, err := api.FindPage(space, title, "page")
+	page, err := api.FindPage(ctx, space, title, confluence.ContentPage)
 	if err != nil {
 		return "", fmt.Errorf("api: find page %q in space %q: %w", title, space, err)
 	}
 
 	// If not found as a page, try to find as a blog post
 	if page == nil {
-		page, err = api.FindPage(space, title, "blogpost")
+		page, err = api.FindPage(ctx, space, title, confluence.ContentBlogPost)
 		if err != nil {
 			return "", fmt.Errorf("api: find blogpost %q in space %q: %w", title, space, err)
 		}
@@ -433,73 +544,18 @@ func getConfluenceLink(
 
 	// Prefer the base URL from the API response (_links.base) as it contains
 	// the canonical user-facing wiki URL (e.g., https://tenant.atlassian.net/wiki).
-	// Fall back to api.BaseURL if _links.base is not available.
+	// Fall back to api.BaseURL() if _links.base is not available.
 	baseURL := page.Links.Base
 	if baseURL == "" {
-		baseURL = api.BaseURL
+		baseURL = api.BaseURL()
 	}
 
-	tiny, err := GenerateTinyLink(baseURL, page.ID)
+	tiny, err := confluence.GenerateTinyLink(baseURL, page.ID)
 	if err != nil {
 		return "", fmt.Errorf("generate tiny link for page %s: %w", page.ID, err)
 	}
 
 	return tiny, nil
-}
-
-// GenerateTinyLink generates a Confluence tiny link from a page ID.
-// The algorithm converts the page ID to a little-endian 32-bit byte array,
-// base64-encodes it, and applies URL-safe transformations.
-// Format: {baseURL}/x/{encodedID}
-//
-// Reference: https://support.atlassian.com/confluence/kb/how-to-programmatically-generate-the-tiny-link-of-a-confluence-page
-func GenerateTinyLink(baseURL string, pageID string) (string, error) {
-	id, err := strconv.ParseUint(pageID, 10, 64)
-	if err != nil {
-		return "", fmt.Errorf("invalid page ID %q: %w", pageID, err)
-	}
-
-	encoded := encodeTinyLinkID(id)
-	baseURL = strings.TrimSuffix(baseURL, "/")
-
-	return baseURL + "/x/" + encoded, nil
-}
-
-// encodeTinyLinkID encodes a page ID into the Confluence tiny link format.
-// This is the core algorithm extracted for testability.
-func encodeTinyLinkID(id uint64) string {
-	// Pack as little-endian. Use 8 bytes to support large page IDs,
-	// but the base64 trimming will remove unnecessary trailing zeros.
-	buf := make([]byte, 8)
-	binary.LittleEndian.PutUint64(buf, id)
-
-	// Trim trailing zero bytes (they become 'A' padding in base64)
-	for len(buf) > 1 && buf[len(buf)-1] == 0 {
-		buf = buf[:len(buf)-1]
-	}
-
-	// Base64 encode
-	encoded := base64.StdEncoding.EncodeToString(buf)
-
-	// Transform to URL-safe format:
-	// - Strip '=' padding
-	// - Replace '/' with '-'
-	// - Replace '+' with '_'
-	var result strings.Builder
-	for _, c := range encoded {
-		switch c {
-		case '=':
-			continue
-		case '/':
-			result.WriteByte('-')
-		case '+':
-			result.WriteByte('_')
-		default:
-			result.WriteRune(c)
-		}
-	}
-
-	return result.String()
 }
 
 // Deferrals remembers which documents linked to pages that did not exist yet.
@@ -547,4 +603,59 @@ func (d *Deferrals) Files() []string {
 	sort.Strings(files)
 
 	return files
+}
+
+// headSize bounds what is read to decide whether a file declares a page: its
+// headers or front matter come first, and a file that is not a document should
+// cost no more than this however large it is.
+const headSize = 64 << 10
+
+// headReader is a LinkFiles that can read the start of a file without the rest.
+type headReader interface {
+	ReadHead(name string, n int) ([]byte, error)
+}
+
+// declaresPage reports whether a file that is not Markdown is published as a
+// page: it sets its own Title, and has a space, its own or the run's.
+//
+// A title taken from the filename or the heading does not count, or every
+// script would be a page. Only the start of the file is read, and a file that
+// does not sniff as text is not one. Only the resolver asks this, and only of a
+// file the run does not publish: one the run publishes is a page whatever its
+// headers say.
+func declaresPage(files LinkFiles, found string, opts metadata.ExtractOptions) (bool, error) {
+	var (
+		head []byte
+		err  error
+	)
+
+	if hr, ok := files.(headReader); ok {
+		head, err = hr.ReadHead(found, headSize)
+	} else {
+		head, err = files.ReadFile(found)
+		if err == nil && len(head) > headSize {
+			head = head[:headSize]
+		}
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("read file %s: %w", found, err)
+	}
+
+	if !strings.HasPrefix(http.DetectContentType(head), "text/") {
+		return false, nil
+	}
+
+	own := metadata.ExtractOptions{
+		Filename:    found,
+		Space:       opts.Space,
+		FrontMatter: opts.FrontMatter,
+	}
+
+	meta, _, err := metadata.ExtractMeta(mdsource.Normalize(head), own)
+	if err != nil || meta == nil {
+		return false, nil //nolint:nilerr // a file whose headers do not read declares no page
+	}
+
+	return meta.Space != "" && meta.Title != "", nil
 }

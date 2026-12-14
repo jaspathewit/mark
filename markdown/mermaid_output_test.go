@@ -1,10 +1,10 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -12,23 +12,23 @@ import (
 // TestCompileMarkdownRefusesAnUnknownMermaidOutput covers the one way an
 // unchecked value reaches the renderer.
 //
-// Run validates Config, but CompileMarkdown takes a types.MarkConfig straight
+// Run validates Config, but CompileMarkdown takes a Options straight
 // from a caller and never passes through it -- so a format nobody supports
 // would otherwise fall to the PNG branch and publish a picture that was not
 // asked for, saying nothing at all.
 func TestCompileMarkdownRefusesAnUnknownMermaidOutput(t *testing.T) {
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	document := []byte("# Title\n\n```mermaid\ngraph TD;\n A-->B;\n```\n")
 
-	_, _, err = CompileMarkdown(document, lib, "doc.md", types.MarkConfig{
+	_, _, err = CompileMarkdown(t.Context(), document, lib, "doc.md", Options{
 		Features:      []string{"mermaid"},
 		MermaidOutput: "jpeg",
 		MermaidScale:  1,
 	})
 	require.Error(t, err)
 
-	assert.Contains(t, err.Error(), "mermaid-output")
+	assert.Contains(t, err.Error(), "unknown mermaid output")
 	assert.Contains(t, err.Error(), "jpeg")
 }

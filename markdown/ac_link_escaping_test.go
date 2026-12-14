@@ -1,11 +1,11 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"encoding/xml"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,10 +52,10 @@ func TestACLinkEscaping(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			std, err := stdlib.New(nil)
+			std, err := stdlib.New(context.Background(), nil)
 			require.NoError(t, err)
 
-			out, _, err := CompileMarkdown([]byte(tt.input), std, "test.md", types.MarkConfig{})
+			out, _, err := CompileMarkdown(t.Context(), []byte(tt.input), std, "test.md", Options{})
 			require.NoError(t, err)
 
 			assert.Contains(t, out, tt.want)
@@ -66,10 +66,10 @@ func TestACLinkEscaping(t *testing.T) {
 
 // An ordinary title must be unaffected by the escaping.
 func TestACLinkPlainTitleUnchanged(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte("[t](ac:MyPage)\n"), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte("[t](ac:MyPage)\n"), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, out, `ri:content-title="MyPage"`)

@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/text"
 )
 
 // DetailsTransformer walks the AST and transforms HTML <details><summary> tags into
@@ -41,8 +41,9 @@ func (t *DetailsTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 			return ast.WalkContinue, nil
 		}
 
-		switch n := node.(type) {
-		case *ast.HTMLBlock, *ast.RawHTML, *ast.Text, *ast.String:
+		// Markup only: goldmark gives a tag as raw HTML, so a "<details>" left in
+		// text is one it did not read as a tag, such as an escaped one.
+		if isMarkup(node) {
 			// Text inside an inline code span is literal by definition:
 			// `<details>` in prose documents the tag, it does not open one.
 			if parent := node.Parent(); parent != nil && parent.Kind() == ast.KindCodeSpan {
@@ -54,7 +55,7 @@ func (t *DetailsTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 				return ast.WalkContinue, nil
 			}
 
-			raw := ExtractNodeRawContent(n, source)
+			raw := ExtractNodeRawContent(node, source)
 			if len(raw) == 0 {
 				return ast.WalkContinue, nil
 			}
@@ -65,7 +66,7 @@ func (t *DetailsTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 			// inline siblings in so the element is seen whole, exactly as a block
 			// context already sees it.
 			var folded []ast.Node
-			raw, folded = coalesceInlineDetails(n, raw, source)
+			raw, folded = coalesceInlineDetails(node, raw, source)
 			for _, f := range folded {
 				absorbed[f] = true
 			}
@@ -75,7 +76,7 @@ func (t *DetailsTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 				nodesToReplace = append(nodesToReplace, struct {
 					node ast.Node
 					newB []byte
-				}{node: n, newB: newRaw})
+				}{node: node, newB: newRaw})
 				// The folded siblings' bytes are now part of newB; drop the
 				// originals so their content is not emitted twice.
 				for _, f := range folded {
@@ -111,13 +112,11 @@ func (t *DetailsTransformer) Transform(doc *ast.Document, reader text.Reader, pc
 			// A folded sibling's bytes moved into the fragment that opened the
 			// macro; remove it outright so nothing is emitted twice.
 			if item.newB == nil {
-				parent.RemoveChild(parent, item.node)
+				parent.RemoveChild(item.node)
 				continue
 			}
-			textNode := ast.NewText()
-			textNode.SetAttribute([]byte("replacement-content"), item.newB)
-			parent.InsertBefore(parent, item.node, textNode)
-			parent.RemoveChild(parent, item.node)
+			parent.InsertBefore(item.node, newReplacementNode(item.newB))
+			parent.RemoveChild(item.node)
 		}
 	}
 }

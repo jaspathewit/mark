@@ -3,11 +3,11 @@ package attachment
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/vfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,7 +44,7 @@ func TestAttachmentPatternUploadsEveryMatch(t *testing.T) {
 	write(t, docs, "images/c.png")
 	write(t, docs, "images/notes.txt")
 
-	got, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"images/*.png"})
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"images/*.png"})
 	require.NoError(t, err)
 
 	// Sorted, because the order files are uploaded in should not depend on how
@@ -60,7 +60,7 @@ func TestAttachmentPatternMatchesRecursively(t *testing.T) {
 	write(t, docs, "media/a.png")
 	write(t, docs, "media/nested/b.png")
 
-	got, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"media/**/*.png"})
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"media/**/*.png"})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"media/a.png", "media/nested/b.png"}, names(got))
@@ -72,11 +72,11 @@ func TestAttachmentWithoutAPatternIsUnchanged(t *testing.T) {
 	_, docs := project(t)
 	write(t, docs, "logo.png")
 
-	got, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"logo.png"})
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"logo.png"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"logo.png"}, names(got))
 
-	_, err = ResolveLocalAttachments(vfs.LocalOS, docs, []string{"missing.png"})
+	_, err = ResolveLocalAttachments(LocalOS, docs, []string{"missing.png"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing.png")
 }
@@ -92,7 +92,7 @@ func TestAttachmentNamedLikeAPatternStillWorks(t *testing.T) {
 	_, docs := project(t)
 	write(t, docs, "report[2024].pdf")
 
-	got, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"report[2024].pdf"})
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"report[2024].pdf"})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"report[2024].pdf"}, names(got))
@@ -105,7 +105,7 @@ func TestAttachmentPatternMatchingNothingIsReportedByName(t *testing.T) {
 	_, docs := project(t)
 	write(t, docs, "images/a.png")
 
-	_, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"pictures/*.png"})
+	_, err := ResolveLocalAttachments(LocalOS, docs, []string{"pictures/*.png"})
 	require.Error(t, err)
 
 	// %q in the error doubles the backslashes of a Windows path.
@@ -123,16 +123,60 @@ func TestAttachmentPatternCannotReachOutsideTheProject(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.Remove(secret) })
 
-	_, err := ResolveLocalAttachments(vfs.LocalOS, docs,
+	_, err := ResolveLocalAttachments(LocalOS, docs,
 		[]string{filepath.Join("..", "..", "secret-"+filepath.Base(root)+".pem")})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrOutsideProject)
 
 	// And the same reach written as a pattern, which is the form that would
 	// otherwise sweep up whatever it found.
-	_, err = ResolveLocalAttachments(vfs.LocalOS, docs, []string{filepath.Join("..", "..", "*.pem")})
+	_, err = ResolveLocalAttachments(LocalOS, docs, []string{filepath.Join("..", "..", "*.pem")})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrOutsideProject)
+}
+
+// TestAttachmentPatternInADirectoryNamedLikeAPattern covers a document whose
+// own directory holds glob syntax: only what the document wrote is a pattern,
+// so "docs[1]" is that directory and not a character class matching "docs1",
+// and an unclosed "{" is a name rather than a syntax error.
+func TestAttachmentPatternInADirectoryNamedLikeAPattern(t *testing.T) {
+	root, _ := project(t)
+
+	dirs := []string{"docs[1]", "a{b", "c}d", "e{f,g}"}
+	if runtime.GOOS != "windows" {
+		// A backslash in the directory would escape the bracket after it,
+		// were the directory part of the pattern.
+		dirs = append(dirs, `h\[i`)
+	}
+
+	for _, dir := range dirs {
+		t.Run(dir, func(t *testing.T) {
+			base := filepath.Join(root, dir)
+			write(t, base, "images/right.png")
+
+			// What the directory would match if it were read as a pattern.
+			write(t, root, "docs1/images/wrong.png")
+			write(t, root, "ef/images/wrong.png")
+			write(t, root, "h[i/images/wrong.png")
+
+			got, err := ResolveLocalAttachments(LocalOS, base, []string{"images/*.png"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"images/right.png"}, names(got))
+			assert.Equal(t, "content of images/right.png", string(got[0].FileBytes))
+		})
+	}
+}
+
+// TestAttachmentPatternWithAnUpwardPrefix covers a pattern that starts by
+// leaving the document's directory, as shared images usually are reached.
+func TestAttachmentPatternWithAnUpwardPrefix(t *testing.T) {
+	root, docs := project(t)
+	write(t, root, "shared/a.png")
+	write(t, root, "shared/b.png")
+
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"../shared/*.png"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"../shared/a.png", "../shared/b.png"}, names(got))
 }
 
 // TestMatchedAttachmentsAreNotReportedUnused covers the noise a pattern would
@@ -146,7 +190,7 @@ func TestMatchedAttachmentsAreNotReportedUnused(t *testing.T) {
 	write(t, docs, "images/b.png")
 	write(t, docs, "named.png")
 
-	got, err := ResolveLocalAttachments(vfs.LocalOS, docs, []string{"images/*.png", "named.png"})
+	got, err := ResolveLocalAttachments(LocalOS, docs, []string{"images/*.png", "named.png"})
 	require.NoError(t, err)
 
 	resolver := NewResolver(got)

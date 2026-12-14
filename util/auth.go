@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kovetskiy/mark/v17/confluence"
 	"github.com/rs/zerolog/log"
 )
 
@@ -25,11 +26,19 @@ const passwordCommandTimeout = 60 * time.Second
 // hold the run open past the timeout.
 const passwordCommandWaitDelay = 2 * time.Second
 
+// ErrNoPageID is a --url that names more than the instance and carries no
+// page id.
+var ErrNoPageID = errors.New("the URL carries no page id")
+
 type Credentials struct {
 	Username string
 	Password string
 	BaseURL  string
 	PageID   string
+
+	// Offline says a compile was given no Confluence to reach: BaseURL is
+	// then a placeholder, never to be asked anything.
+	Offline bool
 }
 
 func GetCredentials(
@@ -37,7 +46,7 @@ func GetCredentials(
 	username string,
 	password string,
 	passwordCommand string,
-	targetURL string,
+	pageURL string,
 	baseURL string,
 	compileOnly bool,
 
@@ -61,13 +70,15 @@ func GetCredentials(
 	// anywhere for want of a base URL has no business asking a keyring for a
 	// token it will never send: putting somebody through a pinentry dialog and
 	// then failing on the configuration is a strange order to do things in.
-	if compileOnly && targetURL == "" {
-		targetURL = "http://localhost"
+	pageURLGiven := pageURL != ""
+	offline := compileOnly && !pageURLGiven && baseURL == ""
+	if compileOnly && !pageURLGiven {
+		pageURL = "http://localhost"
 	}
 
-	url, err := url.Parse(targetURL)
+	url, err := url.Parse(pageURL)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse %q as url: %w", targetURL, err)
+		return nil, fmt.Errorf("unable to parse %q as url: %w", pageURL, err)
 	}
 
 	if url.Host == "" && baseURL == "" {
@@ -77,10 +88,30 @@ func GetCredentials(
 		)
 	}
 
-	contextPath, pageID := parseTargetURL(url)
+	contextPath, pageID := confluence.SplitPageURL(url)
+	pageBase := url.Scheme + "://" + url.Host + contextPath
+
+	if pageURLGiven && pageID == "" {
+		pageID, err = shortLinkOrInstance(url, contextPath, baseURL)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"the page URL %q (--url, MARK_PAGE_URL or url in the configuration file) names no page "+
+					"mark can publish to by its id: give the page's address as "+
+					".../pages/viewpage.action?pageId=ID, .../spaces/KEY/pages/ID/Title or a short /x/ link, "+
+					"or set it aside with --url \"\", set the base URL and name the page with Space and Title headers: %w",
+				pageURL, err,
+			)
+		}
+	}
 
 	if baseURL == "" {
-		baseURL = url.Scheme + "://" + url.Host + contextPath
+		baseURL = pageBase
+	} else if pageURLGiven && url.Host != "" {
+		err := checkPageURLInstance(baseURL, pageBase,
+			"set the base URL to "+pageBase+", or leave --url out and name the page with Space and Title headers")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	baseURL = strings.TrimRight(baseURL, `/`)
@@ -149,9 +180,72 @@ func GetCredentials(
 		Password: password,
 		BaseURL:  baseURL,
 		PageID:   pageID,
+		Offline:  offline,
 	}
 
 	return creds, nil
+}
+
+// instanceLanding are the paths, below the context path, a browser shows for
+// the instance itself, which name no page of it.
+var instanceLanding = map[string]bool{
+	"":                  true,
+	"/home":             true,
+	"/dashboard.action": true,
+	"/index.action":     true,
+}
+
+// shortLinkOrInstance settles a page URL in which SplitPageURL found no page
+// id: a short link carries one, encoded, and a URL that names the instance
+// alone needs none. Anything else names something in the instance that is not
+// a page id, and reading it as the instance alone would publish wherever each
+// document's headers say; it is ErrNoPageID.
+func shortLinkOrInstance(target *url.URL, contextPath, baseURL string) (string, error) {
+	// The base URL names the instance whatever its context path looks like,
+	// and so does a page URL that repeats it.
+	if base, err := url.Parse(baseURL); err == nil && baseURL != "" && target.Host != "" &&
+		strings.TrimRight(base.EscapedPath(), "/") == strings.TrimRight(target.EscapedPath(), "/") {
+		return "", nil
+	}
+
+	rest := strings.TrimPrefix(strings.TrimRight(target.EscapedPath(), "/"), contextPath)
+
+	if code, ok := strings.CutPrefix(rest, "/x/"); ok {
+		pageID, err := confluence.DecodeTinyLinkID(code)
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", ErrNoPageID, err)
+		}
+
+		return pageID, nil
+	}
+
+	// Without a host there is no instance for the value to name.
+	if target.Host == "" || !instanceLanding[rest] {
+		return "", ErrNoPageID
+	}
+
+	return "", nil
+}
+
+// checkPageURLInstance refuses a page URL, by its base pageBase, that is not
+// on the configured instance, as confluence.SameInstance decides: the page id
+// in it names a page of that one instance only. advice says what to do
+// instead. The error wraps SameInstance's, so errors.Is matches
+// confluence.ErrOtherInstance.
+func checkPageURLInstance(configured, pageBase, advice string) error {
+	err := confluence.SameInstance(configured, pageBase)
+	if err != nil && !errors.Is(err, confluence.ErrOtherInstance) {
+		return fmt.Errorf("unable to compare --url with the base URL: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf(
+			"--url is not a page of the instance the base URL (--base-url, MARK_BASE_URL or base-url "+
+				"in the configuration file) names, and a page id names a page of one instance only (%s): %w",
+			advice, err,
+		)
+	}
+
+	return nil
 }
 
 // runPasswordCommand runs command and returns the first line of what it printed.
@@ -233,89 +327,4 @@ func firstLine(out string) string {
 	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
 
 	return strings.TrimSpace(line)
-}
-
-// pagePathSegments are the path segments at which a Confluence page URL stops
-// naming the instance and starts naming something in it: the viewpage.action
-// form, the /spaces/KEY/pages/ID/Title form Cloud uses, /display/KEY/Title, a
-// /x/ tiny link, a plugin's page such as viewsource's, and the home page.
-// Any *.action segment marks the same boundary.
-var pagePathSegments = map[string]bool{
-	"pages":   true,
-	"spaces":  true,
-	"display": true,
-	"x":       true,
-	"plugins": true,
-	"home":    true,
-}
-
-// namesSomethingInTheInstance reports whether a path segment is where a URL
-// stops naming the instance.
-func namesSomethingInTheInstance(segment string) bool {
-	return pagePathSegments[segment] || strings.HasSuffix(segment, ".action")
-}
-
-// parseTargetURL reads the context path and the page id out of the URL of a
-// page, as -l takes it.
-//
-// The context path is everything ahead of the part that names the page: /wiki
-// on Cloud, whatever the instance is deployed under on Server -- /confluence is
-// the usual one -- and nothing at all on an instance at the root. Taking only
-// the scheme and host sent every REST call to https://x.atlassian.net/rest/api
-// rather than https://x.atlassian.net/wiki/rest/api.
-//
-// A URL with none of those parts in it is taken to name the instance only when
-// it names nothing else: no pageId, and a path of at most one plain segment,
-// as in https://x.atlassian.net/wiki. Anything else is a page of a kind not
-// recognised here, and its path says nothing reliable about the context path,
-// so none is assumed -- the scheme and host, as before this was read at all.
-//
-// The page id comes from the pageId parameter of the viewpage.action form, or
-// from the segment after pages/ in the /spaces/KEY/pages/ID/Title form, which is
-// the one a browser shows on Cloud.
-func parseTargetURL(target *url.URL) (string, string) {
-	pageID := target.Query().Get("pageId")
-
-	path := strings.TrimRight(target.EscapedPath(), "/")
-	segments := strings.Split(path, "/")
-
-	at := -1
-	for i, segment := range segments {
-		if i > 0 && namesSomethingInTheInstance(segment) {
-			at = i
-
-			break
-		}
-	}
-
-	if at == -1 {
-		if pageID == "" && len(segments) <= 2 && !strings.Contains(path, ".") {
-			return path, pageID
-		}
-
-		return "", pageID
-	}
-
-	if pageID == "" && segments[at] == "spaces" {
-		pageID = spacesPageID(segments[at:])
-	}
-
-	return strings.Join(segments[:at], "/"), pageID
-}
-
-// spacesPageID returns the page id out of spaces/KEY/pages/ID/Title, or "" when
-// segments are not that. An edit URL puts a word ahead of the id --
-// pages/edit-v2/ID -- so the id is the first number after pages/.
-func spacesPageID(segments []string) string {
-	if len(segments) < 4 || segments[2] != "pages" {
-		return ""
-	}
-
-	for _, segment := range segments[3:] {
-		if segment != "" && strings.Trim(segment, "0123456789") == "" {
-			return segment
-		}
-	}
-
-	return ""
 }

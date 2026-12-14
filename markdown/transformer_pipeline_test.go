@@ -1,13 +1,13 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/metadata"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,10 +30,10 @@ inline: "<!-- Include: meta_header.md\nname: ${1} -->" -->
 
 This is the main body text.`)
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	cfg := types.MarkConfig{
+	cfg := Options{
 		IncludePath: tempDir,
 	}
 
@@ -41,7 +41,7 @@ This is the main body text.`)
 	// file inside the directory, not the directory: passing a directory hid a
 	// base-directory bug in the AST transformers, which resolve relative
 	// template paths against the document's own directory.
-	htmlOutput, _, err := CompileMarkdown(markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
+	htmlOutput, _, err := CompileMarkdown(t.Context(), markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
 	require.NoError(t, err)
 
 	// Assert that Macro expanded into Include, and Include expanded into Content
@@ -49,17 +49,12 @@ This is the main body text.`)
 	assert.Contains(t, htmlOutput, "main body text")
 
 	// Verify Metadata can be extracted from the expanded document
-	meta, _, err := metadata.ExtractMeta(
-		[]byte(htmlOutput),
-		"MYSPACE",
-		true,
-		false,
-		"test.md",
-		nil,
-		false,
-		"",
-		true,
-	)
+	meta, _, err := metadata.ExtractMeta([]byte(htmlOutput), metadata.ExtractOptions{
+		Filename:    "test.md",
+		Space:       "MYSPACE",
+		TitleFromH1: true,
+		FrontMatter: true,
+	})
 	require.NoError(t, err)
 	assert.Equal(t, "MYSPACE", meta.Space)
 }
@@ -91,14 +86,14 @@ inline: "<!-- Include: inc3.md\ntext: ${1} -->" -->
 	// Main document: Includes inc1.md
 	markdownInput := []byte("<!-- Include: inc1.md -->\n\nRoot document body.")
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	cfg := types.MarkConfig{
+	cfg := Options{
 		IncludePath: tempDir,
 	}
 
-	htmlOutput, _, err := CompileMarkdown(markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
+	htmlOutput, _, err := CompileMarkdown(t.Context(), markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
 	require.NoError(t, err)
 
 	// Assert that multi-level nested includes and macro expansions succeeded
@@ -106,17 +101,12 @@ inline: "<!-- Include: inc3.md\ntext: ${1} -->" -->
 	assert.Contains(t, htmlOutput, "Root document body")
 
 	// Verify Metadata extracted from deep nested template
-	meta, _, err := metadata.ExtractMeta(
-		[]byte(htmlOutput),
-		"DEEPSPACE",
-		true,
-		false,
-		"test.md",
-		nil,
-		false,
-		"",
-		true,
-	)
+	meta, _, err := metadata.ExtractMeta([]byte(htmlOutput), metadata.ExtractOptions{
+		Filename:    "test.md",
+		Space:       "DEEPSPACE",
+		TitleFromH1: true,
+		FrontMatter: true,
+	})
 	require.NoError(t, err)
 	assert.Equal(t, "DEEPSPACE", meta.Space)
 }
@@ -134,14 +124,14 @@ func TestCircularIncludeLoopError(t *testing.T) {
 
 	markdownInput := []byte("<!-- Include: a.md -->")
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	cfg := types.MarkConfig{
+	cfg := Options{
 		IncludePath: tempDir,
 	}
 
-	_, _, err = CompileMarkdown(markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
+	_, _, err = CompileMarkdown(t.Context(), markdownInput, std, filepath.Join(tempDir, "doc.md"), cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "circular include detected")
 }

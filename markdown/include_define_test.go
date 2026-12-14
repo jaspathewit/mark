@@ -1,12 +1,12 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,22 +33,18 @@ func TestIncludedDefinesStayWithTheirFragment(t *testing.T) {
 		"b/frag.md": `{{ define "hdr" }}header-b{{ end }}{{ template "hdr" }}` + "\n",
 	})
 
-	for name, compile := range compilers {
-		t.Run(name, func(t *testing.T) {
-			lib, err := stdlib.New(nil)
-			require.NoError(t, err)
+	lib, err := stdlib.New(context.Background(), nil)
+	require.NoError(t, err)
 
-			doc := []byte("<!-- Include: frag.md -->\n")
-			for _, page := range []struct{ path, want string }{
-				{"a/one.md", "header-a"},
-				{"b/one.md", "header-b"},
-				{"a/two.md", "header-a"},
-			} {
-				out, _, err := compile(doc, lib, filepath.Join(dir, page.path), types.MarkConfig{})
-				require.NoError(t, err, page.path)
-				assert.Contains(t, out, page.want, page.path)
-			}
-		})
+	doc := []byte("<!-- Include: frag.md -->\n")
+	for _, page := range []struct{ path, want string }{
+		{"a/one.md", "header-a"},
+		{"b/one.md", "header-b"},
+		{"a/two.md", "header-a"},
+	} {
+		out, _, err := CompileMarkdown(t.Context(), doc, lib, filepath.Join(dir, page.path), Options{})
+		require.NoError(t, err, page.path)
+		assert.Contains(t, out, page.want, page.path)
 	}
 }
 
@@ -66,17 +62,13 @@ func TestIncludedDefinesServeTheRestOfThePage(t *testing.T) {
 
 	doc := []byte("<!-- Include: macros.md -->\n\n# Doc\n\nsee BOX-hello\n\n<!-- Include: later.md\ntext: sibling -->\n")
 
-	for name, compile := range compilers {
-		t.Run(name, func(t *testing.T) {
-			lib, err := stdlib.New(nil)
-			require.NoError(t, err)
+	lib, err := stdlib.New(context.Background(), nil)
+	require.NoError(t, err)
 
-			out, _, err := compile(doc, lib, filepath.Join(dir, "doc.md"), types.MarkConfig{})
-			require.NoError(t, err)
-			assert.Contains(t, out, "<p>see <b>hello</b></p>")
-			assert.Contains(t, out, "[<b>sibling</b>]")
-		})
-	}
+	out, _, err := CompileMarkdown(t.Context(), doc, lib, filepath.Join(dir, "doc.md"), Options{})
+	require.NoError(t, err)
+	assert.Contains(t, out, "<p>see <b>hello</b></p>")
+	assert.Contains(t, out, "[<b>sibling</b>]")
 }
 
 // TestIncludedDefineDoesNotReplaceStdlib covers a fragment defining a name the
@@ -89,14 +81,14 @@ func TestIncludedDefineDoesNotReplaceStdlib(t *testing.T) {
 		"a/frag.md": `{{ define "ac:box" }}HIJACKED{{ end }}{{ template "ac:box" }}` + "\n",
 	})
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte("<!-- Include: frag.md -->\n"), lib, filepath.Join(dir, "a/one.md"), types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte("<!-- Include: frag.md -->\n"), lib, filepath.Join(dir, "a/one.md"), Options{})
 	require.NoError(t, err)
 	assert.Contains(t, out, "HIJACKED")
 
-	out, _, err = CompileMarkdown([]byte("<!-- Include: ac:box\nName: info\nBody: hello -->\n"), lib, filepath.Join(dir, "b/two.md"), types.MarkConfig{})
+	out, _, err = CompileMarkdown(t.Context(), []byte("<!-- Include: ac:box\nName: info\nBody: hello -->\n"), lib, filepath.Join(dir, "b/two.md"), Options{})
 	require.NoError(t, err)
 	assert.NotContains(t, out, "HIJACKED")
 	assert.Contains(t, out, `<ac:structured-macro ac:name="info">`)
@@ -111,10 +103,10 @@ func TestIncludedDefineReachesNestedInclude(t *testing.T) {
 		"inner.md": `[{{ template "hdr" }}]` + "\n",
 	})
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte("<!-- Include: outer.md -->\n"), lib, filepath.Join(dir, "page.md"), types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte("<!-- Include: outer.md -->\n"), lib, filepath.Join(dir, "page.md"), Options{})
 	require.NoError(t, err)
 	assert.Contains(t, out, "[from-outer]")
 }
@@ -127,14 +119,14 @@ func TestInlineMacroDefineDoesNotReplaceStdlib(t *testing.T) {
 		"     inline: '{{ define \"ac:box\" }}HIJACKED{{ end }}{{ template \"ac:box\" }}' -->\n\n" +
 		"BOX\n"
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
-	out, _, err := CompileMarkdown([]byte(macroPage), lib, filepath.Join(t.TempDir(), "a.md"), types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(macroPage), lib, filepath.Join(t.TempDir(), "a.md"), Options{})
 	require.NoError(t, err)
 	assert.Contains(t, out, "HIJACKED")
 
-	out, _, err = CompileMarkdown([]byte("<!-- Include: ac:box\nName: info\nBody: hello -->\n"), lib, filepath.Join(t.TempDir(), "b.md"), types.MarkConfig{})
+	out, _, err = CompileMarkdown(t.Context(), []byte("<!-- Include: ac:box\nName: info\nBody: hello -->\n"), lib, filepath.Join(t.TempDir(), "b.md"), Options{})
 	require.NoError(t, err)
 	assert.NotContains(t, out, "HIJACKED")
 	assert.Contains(t, out, `<ac:structured-macro ac:name="info">`)

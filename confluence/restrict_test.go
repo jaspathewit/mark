@@ -1,10 +1,14 @@
 package confluence_test
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/confluence/confluencetest"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/confluence/confluencetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +25,7 @@ func newCloudRestrictAPI(t *testing.T) (*confluence.API, *confluencetest.Server,
 		Email:     "me@example.com",
 		FullName:  "Mark Bot",
 	})
-	require.True(t, api.IsCloud(), "the fixture has to look like Cloud for this to mean anything")
+	require.True(t, mustCloud(t, api), "the fixture has to look like Cloud for this to mean anything")
 	return api, server, &confluence.PageInfo{ID: stored.ID, Title: stored.Title}
 }
 
@@ -31,7 +35,7 @@ func newCloudRestrictAPI(t *testing.T) (*confluence.API, *confluencetest.Server,
 func TestRestrictPageUpdatesUnknownUserFails(t *testing.T) {
 	api, server, page := newCloudRestrictAPI(t)
 
-	err := api.RestrictPageUpdates(page, "Nobody Here")
+	err := api.RestrictPageUpdates(context.Background(), page, "Nobody Here")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `"Nobody Here"`, "the user that could not be resolved has to be named")
 	assert.Contains(t, err.Error(), page.ID)
@@ -47,8 +51,27 @@ func TestRestrictPageUpdatesUnknownUserFails(t *testing.T) {
 func TestRestrictPageUpdatesCurrentUserByEmail(t *testing.T) {
 	api, server, page := newCloudRestrictAPI(t)
 
-	require.NoError(t, api.RestrictPageUpdates(page, "ME@example.com"))
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, "ME@example.com"))
 	assert.Equal(t, []string{"acct-me"}, server.Page(page.ID).UpdateRestrictedTo)
+}
+
+// newCloudRestrictAPIWithoutCurrentUser is a Cloud fake whose /user/current
+// refuses. It is addressed through the gateway, so the client knows it is
+// Cloud without asking for the current user and caching the answer.
+func newCloudRestrictAPIWithoutCurrentUser(t *testing.T) (*confluence.API, *confluencetest.Server, *confluence.PageInfo) {
+	t.Helper()
+	server := confluencetest.New(t)
+	server.AddSpace("DOCS")
+	stored := server.AddPage("DOCS", "Locked", "page", "")
+	server.SetFail(func(r *http.Request) (int, string, bool) {
+		if strings.HasSuffix(r.URL.Path, "/rest/api/user/current") {
+			return http.StatusForbidden, `{"message":"forbidden"}`, true
+		}
+		return 0, "", false
+	})
+	api := confluence.NewAPI(server.URL+"/ex/confluence/cloud-id", confluence.Options{Username: "user", Password: "token"})
+	require.True(t, mustCloud(t, api))
+	return api, server, &confluence.PageInfo{ID: stored.ID, Title: stored.Title}
 }
 
 // TestRestrictPageUpdatesNamedUser restricts to someone other than the
@@ -57,7 +80,7 @@ func TestRestrictPageUpdatesNamedUser(t *testing.T) {
 	api, server, page := newCloudRestrictAPI(t)
 	server.AddUser(confluencetest.User{AccountID: "acct-alice", FullName: "Alice Example"})
 
-	require.NoError(t, api.RestrictPageUpdates(page, "Alice Example"))
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, "Alice Example"))
 	assert.Equal(t, []string{"acct-alice"}, server.Page(page.ID).UpdateRestrictedTo)
 }
 
@@ -67,7 +90,7 @@ func TestRestrictPageUpdatesNamedUser(t *testing.T) {
 func newCloudLoginAPI(t *testing.T, login, email string) (*confluence.API, *confluencetest.Server, *confluence.PageInfo) {
 	t.Helper()
 	server := confluencetest.New(t)
-	api := confluence.NewAPI(server.URL, login, "token", false)
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: login, Password: "token"})
 	server.AddSpace("DOCS")
 	stored := server.AddPage("DOCS", "Locked", "page", "")
 	server.SetCurrentUser(confluencetest.User{
@@ -75,7 +98,7 @@ func newCloudLoginAPI(t *testing.T, login, email string) (*confluence.API, *conf
 		Email:     email,
 		FullName:  "Mark Bot",
 	})
-	require.True(t, api.IsCloud(), "the fixture has to look like Cloud for this to mean anything")
+	require.True(t, mustCloud(t, api), "the fixture has to look like Cloud for this to mean anything")
 	return api, server, &confluence.PageInfo{ID: stored.ID, Title: stored.Title}
 }
 
@@ -92,7 +115,7 @@ func TestRestrictPageUpdatesOwnLoginWithoutVisibleEmail(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			api, server, page := newCloudLoginAPI(t, "login@example.com", email)
 
-			require.NoError(t, api.RestrictPageUpdates(page, "Login@Example.com"))
+			require.NoError(t, api.RestrictPageUpdates(context.Background(), page, "Login@Example.com"))
 			assert.Equal(t, []string{"acct-me"}, server.Page(page.ID).UpdateRestrictedTo)
 		})
 	}
@@ -104,7 +127,7 @@ func TestRestrictPageUpdatesOwnLoginWithoutVisibleEmail(t *testing.T) {
 func TestRestrictPageUpdatesOtherNameStillRefused(t *testing.T) {
 	api, server, page := newCloudLoginAPI(t, "login@example.com", "")
 
-	err := api.RestrictPageUpdates(page, "someone-else@example.com")
+	err := api.RestrictPageUpdates(context.Background(), page, "someone-else@example.com")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to restrict the page to anyone else")
 	assert.Empty(t, server.Page(page.ID).UpdateRestrictedTo)
@@ -117,10 +140,88 @@ func TestRestrictPageUpdatesOtherNameStillRefused(t *testing.T) {
 func TestRestrictPageUpdatesTokenWithoutUsername(t *testing.T) {
 	api, server, page := newCloudLoginAPI(t, "", "")
 
-	require.NoError(t, api.RestrictPageUpdates(page, ""))
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, ""))
 	assert.Equal(t, []string{"acct-me"}, server.Page(page.ID).UpdateRestrictedTo)
 
-	err := api.RestrictPageUpdates(page, "someone-else@example.com")
+	err := api.RestrictPageUpdates(context.Background(), page, "someone-else@example.com")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "refusing to restrict the page to anyone else")
+}
+
+func TestRestrictPageUpdatesNamedUserWhenCurrentUnavailable(t *testing.T) {
+	api, server, page := newCloudRestrictAPIWithoutCurrentUser(t)
+	server.AddUser(confluencetest.User{AccountID: "acct-alice", FullName: "Alice Example"})
+
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, "Alice Example"))
+	assert.Equal(t, []string{"acct-alice"}, server.Page(page.ID).UpdateRestrictedTo)
+}
+
+// TestRestrictPageUpdatesTakesNoContent: Server and Data Center answer the
+// restriction with 204 and no body. The restriction is in place by then, and
+// reading the empty answer as a failure failed every page under --edit-lock.
+func TestRestrictPageUpdatesTakesNoContent(t *testing.T) {
+	restricted := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/api/user/current":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"username":"user","userKey":"key-1"}`))
+		case "/rest/api/content/1/restriction":
+			restricted = r.Method == http.MethodPost
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	api := confluence.NewAPI(server.URL, confluence.Options{Username: "user", Password: "token"})
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), &confluence.PageInfo{ID: "1"}, "user"))
+	assert.True(t, restricted)
+}
+
+// TestRestrictPageUpdatesServerCurrentUser: on Server and Data Center an empty
+// name restricts the page to the login api authenticates with, or, for a
+// Personal Access Token, to the username the current user has.
+func TestRestrictPageUpdatesServerCurrentUser(t *testing.T) {
+	for _, tc := range []struct {
+		name, login, want string
+	}{
+		{name: "login", login: "alice", want: "alice"},
+		{name: "token", login: "", want: "current"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := confluencetest.New(t)
+			server.SetDataCenter()
+			stored := server.AddPage("DOCS", "Locked", "page", "")
+			api := confluence.NewAPI(server.URL, confluence.Options{Username: tc.login, Password: "token"})
+			page := &confluence.PageInfo{ID: stored.ID, Title: stored.Title}
+
+			require.NoError(t, api.RestrictPageUpdates(context.Background(), page, ""))
+			assert.Equal(t, []string{tc.want}, server.Page(page.ID).UpdateRestrictedTo)
+		})
+	}
+}
+
+// TestRestrictPageUpdatesAlreadyLocked: --edit-lock on a page a previous run
+// locked sends nothing, rather than a request that changes nothing and that
+// Cloud now and then fails.
+func TestRestrictPageUpdatesAlreadyLocked(t *testing.T) {
+	api, server, page := newCloudRestrictAPI(t)
+	server.SetRestrictions(page.ID, confluence.RestrictUpdate, []string{"acct-other", "acct-me"}, nil)
+
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, ""))
+	assert.Zero(t, server.CountRequests("POST", "/restriction"))
+	assert.Equal(t, []string{"acct-other", "acct-me"}, server.Page(page.ID).UpdateRestrictedTo)
+}
+
+// TestRestrictPageUpdatesLockedToSomeoneElse adds the user to a page whose
+// updates are restricted to others only.
+func TestRestrictPageUpdatesLockedToSomeoneElse(t *testing.T) {
+	api, server, page := newCloudRestrictAPI(t)
+	server.SetRestrictions(page.ID, confluence.RestrictUpdate, []string{"acct-other"}, nil)
+
+	require.NoError(t, api.RestrictPageUpdates(context.Background(), page, ""))
+	assert.Equal(t, 1, server.CountRequests("POST", "/restriction"))
+	assert.Equal(t, []string{"acct-other", "acct-me"}, server.Page(page.ID).UpdateRestrictedTo)
 }

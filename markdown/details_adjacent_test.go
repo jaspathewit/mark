@@ -1,11 +1,11 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +23,7 @@ import (
 // What makes it worth a test of its own is that the result is well-formed, so
 // nothing downstream objects: the page publishes, wrong, in silence.
 func TestAdjacentDetailsDoNotNest(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	// Distinctive words, because a letter of their own would match inside the
@@ -31,7 +31,7 @@ func TestAdjacentDetailsDoNotNest(t *testing.T) {
 	document := "<details><summary>title a</summary>\n\nFIRSTBODY\n\n" +
 		"</details><details><summary>title c</summary>\n\nSECONDBODY\n\n</details>\n"
 
-	out, _, err := CompileMarkdown([]byte(document), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(document), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	assert.Equal(t, 2, strings.Count(out, `ac:name="expand"`), "both sections should be published")
@@ -56,13 +56,13 @@ func TestAdjacentDetailsDoNotNest(t *testing.T) {
 // TestAdjacentDetailsOnOneLineStillPublishBoth is the same shape without the
 // blank lines, where the fragments are whole rather than split.
 func TestAdjacentDetailsOnOneLineStillPublishBoth(t *testing.T) {
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	document := "<details><summary>a</summary>\nb\n</details>\n" +
 		"<details><summary>c</summary>\nd\n</details>\n"
 
-	out, _, err := CompileMarkdown([]byte(document), std, "test.md", types.MarkConfig{})
+	out, _, err := CompileMarkdown(t.Context(), []byte(document), std, "test.md", Options{})
 	require.NoError(t, err)
 
 	require.NoError(t, CheckWellFormed(out))

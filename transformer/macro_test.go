@@ -5,15 +5,14 @@ import (
 	"testing"
 	"text/template"
 
-	cmarkdown "github.com/kovetskiy/mark/v16/markdown"
-	ctransformer "github.com/kovetskiy/mark/v16/transformer"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/internal/goldmarktest"
+	"github.com/kovetskiy/mark/v17/markdown"
+	ctransformer "github.com/kovetskiy/mark/v17/transformer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/util"
+	"github.com/yuin/goldmark/v2/parser"
+	"github.com/yuin/goldmark/v2/renderer/html"
+	"github.com/yuin/goldmark/v2/util"
 )
 
 func TestMacroTransformerInline(t *testing.T) {
@@ -25,13 +24,14 @@ inline: "Hello ${1}!" -->
 
 	transformer := ctransformer.NewMacroTransformer("test.md", "", "", template.New("test"))
 
-	gm := goldmark.New(
-		goldmark.WithParserOptions(
+	gm := goldmarktest.New(
+		goldmarktest.WithParserOptions(
 			parser.WithASTTransformers(
-				util.Prioritized(transformer, 100),
+				util.Prioritized[parser.ASTTransformer](transformer, 100),
 			),
 		),
-		goldmark.WithRendererOptions(
+		goldmarktest.WithRendererOptions(
+			html.WithExtensions(ctransformer.NewHTMLRenderer()),
 			html.WithUnsafe(),
 		),
 	)
@@ -63,13 +63,14 @@ inline: "Box: ${1}." -->
 
 	transformer := ctransformer.NewMacroTransformer("test.md", "", "", template.New("test"))
 
-	gm := goldmark.New(
-		goldmark.WithParserOptions(
+	gm := goldmarktest.New(
+		goldmarktest.WithParserOptions(
 			parser.WithASTTransformers(
-				util.Prioritized(transformer, 100),
+				util.Prioritized[parser.ASTTransformer](transformer, 100),
 			),
 		),
-		goldmark.WithRendererOptions(
+		goldmarktest.WithRendererOptions(
+			html.WithExtensions(ctransformer.NewHTMLRenderer()),
 			html.WithUnsafe(),
 		),
 	)
@@ -93,7 +94,7 @@ inline: "<ac:structured-macro ac:name=\"status\"><ac:parameter ac:name=\"title\"
 | --- | --- |
 | :accept: | Approved |`)
 
-	output, _, err := cmarkdown.CompileMarkdown(markdownInput, nil, "test.md", types.MarkConfig{})
+	output, _, err := markdown.CompileMarkdown(t.Context(), markdownInput, nil, "test.md", markdown.Options{})
 	require.NoError(t, err)
 
 	assert.Contains(t, output, "<ac:structured-macro ac:name=\"status\">")

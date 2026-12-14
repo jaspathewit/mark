@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kovetskiy/mark/v17/confluence"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/urfave/cli/v3"
 )
 
 const (
@@ -29,6 +29,7 @@ const (
 func TestMain(m *testing.M) {
 	switch os.Getenv(helperModeEnv) {
 	case "":
+		clearMarkEnvironment()
 		os.Exit(m.Run())
 
 	case "print":
@@ -112,10 +113,10 @@ func feedStdin(t *testing.T, value string) {
 	}()
 }
 
-// TestGetCredentialsBaseURLFromTargetURL covers the shortest way to publish:
+// TestGetCredentialsBaseURLFromPageURL covers the shortest way to publish:
 // paste the URL of an existing page and let mark take the instance and the page
 // id out of it.
-func TestGetCredentialsBaseURLFromTargetURL(t *testing.T) {
+func TestGetCredentialsBaseURLFromPageURL(t *testing.T) {
 	creds, err := GetCredentials(context.Background(), "user", "secret", "",
 		"https://confluence.example.com/pages/viewpage.action?pageId=12345", "", false)
 	require.NoError(t, err)
@@ -126,11 +127,11 @@ func TestGetCredentialsBaseURLFromTargetURL(t *testing.T) {
 	assert.Equal(t, "secret", creds.Password)
 }
 
-// TestGetCredentialsTargetURLKeepsTheContextPath covers an instance that is
+// TestGetCredentialsPageURLKeepsTheContextPath covers an instance that is
 // not at the root of its host, which every Cloud site is: the page URL is
 // under /wiki, and so is the REST API. Taking only the scheme and host sent
 // every call to the wrong place.
-func TestGetCredentialsTargetURLKeepsTheContextPath(t *testing.T) {
+func TestGetCredentialsPageURLKeepsTheContextPath(t *testing.T) {
 	for _, testcase := range []struct {
 		name   string
 		target string
@@ -166,16 +167,6 @@ func TestGetCredentialsTargetURLKeepsTheContextPath(t *testing.T) {
 			"server spaces form at the root",
 			"https://host/spaces/DOC/pages/77/Title",
 			"https://host", "77",
-		},
-		{
-			"display form",
-			"https://host/confluence/display/DOC/Title",
-			"https://host/confluence", "",
-		},
-		{
-			"space overview names no page",
-			"https://x.atlassian.net/wiki/spaces/DOC/overview",
-			"https://x.atlassian.net/wiki", "",
 		},
 		{
 			"instance only",
@@ -224,15 +215,157 @@ func TestGetCredentialsTargetURLKeepsTheContextPath(t *testing.T) {
 	}
 }
 
-// TestGetCredentialsExplicitBaseURLWins covers -l beside a target URL: the flag
-// is the instance, and the URL only supplies the page id.
-func TestGetCredentialsExplicitBaseURLWins(t *testing.T) {
-	creds, err := GetCredentials(context.Background(), "user", "secret", "",
-		"https://old.example.com/pages/viewpage.action?pageId=7", "https://new.example.com/wiki", false)
-	require.NoError(t, err)
+// TestPageURLShortLink: a short link carries the page id, so --url
+// publishes to that page, as mark export --url reads it.
+func TestPageURLShortLink(t *testing.T) {
+	for _, testcase := range []struct {
+		name, target, base, wantBase string
+	}{
+		{"under a context path", "https://x.atlassian.net/wiki/x/7AM", "", "https://x.atlassian.net/wiki"},
+		{"at the root", "https://host/x/7AM/", "", "https://host"},
+		{"beside a base URL", "https://host/x/7AM", "https://host", "https://host"},
+		{"relative to a base URL", "/x/7AM", "https://host", "https://host"},
+	} {
+		t.Run(testcase.name, func(t *testing.T) {
+			creds, err := GetCredentials(context.Background(), "user", "token", "",
+				testcase.target, testcase.base, false)
+			require.NoError(t, err)
 
-	assert.Equal(t, "https://new.example.com/wiki", creds.BaseURL)
-	assert.Equal(t, "7", creds.PageID)
+			assert.Equal(t, testcase.wantBase, creds.BaseURL)
+			assert.Equal(t, "1004", creds.PageID)
+		})
+	}
+}
+
+// TestPageURLWithoutPageID: a --url that names more than the
+// instance and carries no page id is refused. Read as the instance alone, the
+// run would publish wherever each document's headers say and leave the page
+// the URL names as it was.
+func TestPageURLWithoutPageID(t *testing.T) {
+	for _, testcase := range []struct {
+		name, target, base string
+	}{
+		{"display form", "https://host/confluence/display/DOC/Title", ""},
+		{"display form beside a base URL", "https://host/display/DOC/Title", "https://host"},
+		{"space overview", "https://x.atlassian.net/wiki/spaces/DOC/overview", ""},
+		{"blog post", "https://x.atlassian.net/wiki/spaces/DOC/blog/2024/01/31/77/Title", ""},
+		{"viewpage.action without a pageId", "https://host/pages/viewpage.action", ""},
+		{"a short link that is not one", "https://host/x/a.b", ""},
+		{"a bare id", "1004", "https://host"},
+		{"a word", "page", "https://host"},
+		{"a path that names no page", "/wiki", "https://host"},
+		{"an unrecognised page", "https://host/some/other/view", ""},
+	} {
+		t.Run(testcase.name, func(t *testing.T) {
+			for _, compileOnly := range []bool{false, true} {
+				_, err := GetCredentials(context.Background(), "user", "token", "",
+					testcase.target, testcase.base, compileOnly)
+				require.ErrorIs(t, err, ErrNoPageID)
+				assert.ErrorContains(t, err, testcase.target)
+			}
+		})
+	}
+}
+
+// TestPageURLOfTheInstance: a --url that names the instance and nothing
+// in it gives the base URL, and each document names its own page.
+func TestPageURLOfTheInstance(t *testing.T) {
+	for _, testcase := range []struct {
+		name, target, wantBase string
+	}{
+		{"host", "https://host", "https://host"},
+		{"host and slash", "https://host/", "https://host"},
+		{"context path", "https://x.atlassian.net/wiki", "https://x.atlassian.net/wiki"},
+		{"the home page", "https://x.atlassian.net/wiki/home", "https://x.atlassian.net/wiki"},
+		{"the dashboard", "https://host/confluence/dashboard.action", "https://host/confluence"},
+		{"the index", "https://host/index.action", "https://host"},
+	} {
+		t.Run(testcase.name, func(t *testing.T) {
+			for _, compileOnly := range []bool{false, true} {
+				creds, err := GetCredentials(context.Background(), "user", "token", "",
+					testcase.target, "", compileOnly)
+				require.NoError(t, err)
+
+				assert.Equal(t, testcase.wantBase, creds.BaseURL)
+				assert.Empty(t, creds.PageID)
+			}
+		})
+	}
+}
+
+// TestPageURLThatIsTheBaseURL: a --url that repeats the base URL names the
+// instance alone, whatever the context path is made of.
+func TestPageURLThatIsTheBaseURL(t *testing.T) {
+	for _, base := range []string{
+		"https://host/apps/confluence",
+		"https://host/confluence-7.19",
+		"https://x.atlassian.net/wiki",
+	} {
+		t.Run(base, func(t *testing.T) {
+			creds, err := GetCredentials(context.Background(), "user", "token", "", base+"/", base, false)
+			require.NoError(t, err)
+
+			assert.Equal(t, base, creds.BaseURL)
+			assert.Empty(t, creds.PageID)
+
+			_, err = GetCredentials(context.Background(), "user", "token", "", base+"/display/DOC/Title", base, false)
+			require.ErrorIs(t, err, ErrNoPageID)
+		})
+	}
+}
+
+// TestGetCredentialsExplicitBaseURLWins covers -l beside a target URL on the
+// same instance written another way: the base URL is the one requests go to,
+// and the URL supplies the page id.
+func TestGetCredentialsExplicitBaseURLWins(t *testing.T) {
+	for _, testcase := range []struct {
+		name, base, target string
+	}{
+		{"case", "https://Wiki.Example.com/wiki", "HTTPS://wiki.example.COM/wiki/pages/viewpage.action?pageId=7"},
+		{"default port", "https://wiki.example.com:443/wiki", "https://wiki.example.com/wiki/spaces/D/pages/7/T"},
+		{"base without a context path", "https://wiki.example.com", "https://wiki.example.com/wiki/spaces/D/pages/7"},
+		{"page URL without a context path", "https://wiki.example.com/wiki/", "https://wiki.example.com:443/pages/viewpage.action?pageId=7"},
+		{"gateway", "https://api.atlassian.com/ex/confluence/cloud-id", "https://x.atlassian.net/wiki/spaces/D/pages/7/T"},
+	} {
+		t.Run(testcase.name, func(t *testing.T) {
+			creds, err := GetCredentials(context.Background(), "user", "secret", "",
+				testcase.target, testcase.base, false)
+			require.NoError(t, err)
+
+			assert.Equal(t, strings.TrimRight(testcase.base, "/"), creds.BaseURL)
+			assert.Equal(t, "7", creds.PageID)
+		})
+	}
+}
+
+// TestGetCredentialsRefusesAPageURLOnAnotherInstance: the page id in a URL
+// names a page of that URL's instance only, so with a base URL naming another
+// one it is refused, rather than the page with that id on the configured
+// instance being written.
+func TestGetCredentialsRefusesAPageURLOnAnotherInstance(t *testing.T) {
+	for _, testcase := range []struct {
+		name, base, target string
+	}{
+		{"another host", "https://new.example.com/wiki", "https://old.example.com/pages/viewpage.action?pageId=7"},
+		{"another context path", "https://host/confluence", "https://host/jira/pages/viewpage.action?pageId=7"},
+		{"http", "https://host", "http://host/pages/viewpage.action?pageId=7"},
+		{"a site's URL with the gateway in it", "https://x.atlassian.net/wiki",
+			"https://api.atlassian.com/ex/confluence/cloud-id/wiki/spaces/D/pages/7"},
+		{"compile-only", "https://new.example.com", "https://old.example.com/spaces/D/pages/7/T"},
+	} {
+		t.Run(testcase.name, func(t *testing.T) {
+			_, err := GetCredentials(context.Background(), "user", "secret", "",
+				testcase.target, testcase.base, testcase.name == "compile-only")
+			require.ErrorIs(t, err, confluence.ErrOtherInstance)
+			assert.ErrorContains(t, err, "--url is not a page of the instance the base URL")
+		})
+	}
+
+	_, err := GetCredentials(context.Background(), "user", "secret", "",
+		"https://host/pages/viewpage.action?pageId=7", "host/wiki", false)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, confluence.ErrOtherInstance)
+	assert.ErrorContains(t, err, "unable to compare --url with the base URL")
 }
 
 // TestGetCredentialsTrimsTrailingSlashes covers the base URL as people actually
@@ -275,6 +408,26 @@ func TestGetCredentialsCompileOnlyNeedsNothing(t *testing.T) {
 	assert.Equal(t, "none", creds.Password)
 	assert.Equal(t, "http://localhost", creds.BaseURL)
 	assert.Empty(t, creds.PageID)
+	assert.True(t, creds.Offline, "the placeholder is no Confluence to ask")
+}
+
+// TestGetCredentialsCompileOnlyWithAConfluenceIsNotOffline: a compile given
+// either URL looks its links up there, as it always has.
+func TestGetCredentialsCompileOnlyWithAConfluenceIsNotOffline(t *testing.T) {
+	for name, urls := range map[string][2]string{
+		"base url": {"", "https://confluence.example.com"},
+		"page url": {"https://confluence.example.com/wiki/spaces/DOCS/pages/1/X", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			creds, err := GetCredentials(context.Background(), "", "", "", urls[0], urls[1], true)
+			require.NoError(t, err)
+			assert.False(t, creds.Offline)
+		})
+	}
+
+	creds, err := GetCredentials(context.Background(), "user", "secret", "", "", "https://confluence.example.com", false)
+	require.NoError(t, err)
+	assert.False(t, creds.Offline, "only a compile is ever offline")
 }
 
 // TestGetCredentialsCompileOnlyKeepsRealValues is the boundary of that rule:
@@ -633,7 +786,7 @@ func TestRunPasswordCommandRejectsATruncatedTokenFromAHelperThatLingered(t *test
 }
 
 // TestPasswordCommandFlagReachesCredentials drives the real flag set rather than calling GetCredentials directly.
-// RunMark forwards the flag with a single cmd.String("password-command"), and a name matching no registered flag yields "" instead of an error.
+// RunPublish forwards the flag with a single cmd.String("password-command"), and a name matching no registered flag yields "" instead of an error.
 // That would leave the setting silently inert, so the run has to stop at credential resolution, before any Confluence request.
 func TestPasswordCommandFlagReachesCredentials(t *testing.T) {
 	command := helperCommand(t, "fail", "")
@@ -644,14 +797,8 @@ func TestPasswordCommandFlagReachesCredentials(t *testing.T) {
 	restore := log.Logger
 	t.Cleanup(func() { log.Logger = restore })
 
-	cmd := &cli.Command{
-		Flags:  Flags,
-		Before: CheckFlags,
-		Action: RunMark,
-	}
-
-	err := cmd.Run(context.Background(), []string{
-		"mark",
+	err := newCommand("test").Run(context.Background(), []string{
+		"mark", "publish",
 		"--config", config,
 		"--username", "user",
 		"--base-url", "https://confluence.example.invalid",
@@ -691,14 +838,8 @@ func TestPasswordCommandIsMaskedInTheConfigDump(t *testing.T) {
 		zerolog.SetGlobalLevel(originalLevel)
 	})
 
-	cmd := &cli.Command{
-		Flags:  Flags,
-		Before: CheckFlags,
-		Action: RunMark,
-	}
-
-	_ = cmd.Run(context.Background(), []string{
-		"mark",
+	_ = newCommand("test").Run(context.Background(), []string{
+		"mark", "publish",
 		"--config", config,
 		"--log-level", "DEBUG",
 		"--color", "never",
@@ -715,4 +856,22 @@ func TestPasswordCommandIsMaskedInTheConfigDump(t *testing.T) {
 	assert.Contains(t, string(logged), "password-command: ******")
 	assert.NotContains(t, string(logged), command,
 		"the command must not reach the log in full")
+}
+
+// clearMarkEnvironment unsets every MARK_ variable the suite was started with:
+// anybody who uses mark is likely to have one exported, and a MARK_USERNAME or
+// MARK_CONFIG of their own would decide what the flags resolve to. The tests'
+// own subprocesses are left alone -- their MARK_ variables are the case they
+// were started to run -- and so is anything a test sets for itself.
+func clearMarkEnvironment() {
+	// A subprocess worker is handed MARK_ variables on purpose.
+	if os.Getenv("MARK_TEST_FLAGS") != "" || os.Getenv("MARK_TEST_FEATURES_ARGS") != "" {
+		return
+	}
+	for _, variable := range os.Environ() {
+		name, _, _ := strings.Cut(variable, "=")
+		if strings.HasPrefix(name, "MARK_") {
+			_ = os.Unsetenv(name)
+		}
+	}
 }

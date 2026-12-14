@@ -3,11 +3,10 @@ package renderer_test
 import (
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	crenderer "github.com/kovetskiy/mark/v16/renderer"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/attachment"
+	crenderer "github.com/kovetskiy/mark/v17/renderer"
 	"github.com/stretchr/testify/assert"
-	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/v2/renderer/html"
 )
 
 // collectingAttacher stands in for the extension, which is what collects the
@@ -23,12 +22,12 @@ func (c *collectingAttacher) Attach(a attachment.Attachment) {
 
 // fencedCode renders one fenced block with the given info string.
 //
-// The info string is parsed by parseBlockDetails in fencedcodeblock.go.
+// The info string is parsed by syntax.ParseCodeBlockInfo.
 func fencedCode(t *testing.T, info string) string {
 	t.Helper()
 
-	return render(t, "```"+info+"\nsample\n```\n", []renderer.NodeRenderer{
-		crenderer.NewConfluenceFencedCodeBlockRenderer(newStdlib(t), &collectingAttacher{}, types.MarkConfig{}, ""),
+	return render(t, "```"+info+"\nsample\n```\n", []html.Extension{
+		crenderer.NewConfluenceFencedCodeBlockRenderer(t.Context(), newStdlib(t), &collectingAttacher{}, crenderer.DiagramConfig{}, ""),
 	})
 }
 
@@ -152,6 +151,39 @@ func TestFencedCodeBlockDashLanguage(t *testing.T) {
 		"and the options after it are still read")
 }
 
+// TestFencedCodeBlockDashOptions: after the "-" marker, the first word is an
+// option or the "title" keyword, not a language.
+func TestFencedCodeBlockDashOptions(t *testing.T) {
+	for _, test := range []struct {
+		info string
+		want []string
+	}{
+		{"- collapse", []string{`<ac:parameter ac:name="collapse">true</ac:parameter>`}},
+		{"- 5", []string{
+			`<ac:parameter ac:name="linenumbers">true</ac:parameter>`,
+			`<ac:parameter ac:name="firstline">5</ac:parameter>`,
+		}},
+		{"- title Some code", []string{`<ac:parameter ac:name="title">Some code</ac:parameter>`}},
+		{"- 1 collapse midnight title Some code", []string{
+			`<ac:parameter ac:name="linenumbers">true</ac:parameter>`,
+			`<ac:parameter ac:name="firstline">1</ac:parameter>`,
+			`<ac:parameter ac:name="collapse">true</ac:parameter>`,
+			`<ac:parameter ac:name="theme">midnight</ac:parameter>`,
+			`<ac:parameter ac:name="title">Some code</ac:parameter>`,
+		}},
+	} {
+		t.Run(test.info, func(t *testing.T) {
+			actual := fencedCode(t, test.info)
+			assertWellFormed(t, actual)
+
+			assert.Contains(t, actual, `<ac:parameter ac:name="language"></ac:parameter>`)
+			for _, want := range test.want {
+				assert.Contains(t, actual, want)
+			}
+		})
+	}
+}
+
 // TestFencedCodeBlockDashAlone is the marker with nothing after it.
 func TestFencedCodeBlockDashAlone(t *testing.T) {
 	actual := fencedCode(t, "-")
@@ -184,8 +216,8 @@ func TestFencedCodeBlockBraceInATitleIsKept(t *testing.T) {
 // TestFencedCodeBlockEscapesTheCDATATerminator covers a code sample carrying
 // the one sequence CDATA cannot hold.
 func TestFencedCodeBlockEscapesTheCDATATerminator(t *testing.T) {
-	actual := render(t, "```xml\n<![CDATA[x]]>\n```\n", []renderer.NodeRenderer{
-		crenderer.NewConfluenceFencedCodeBlockRenderer(newStdlib(t), &collectingAttacher{}, types.MarkConfig{}, ""),
+	actual := render(t, "```xml\n<![CDATA[x]]>\n```\n", []html.Extension{
+		crenderer.NewConfluenceFencedCodeBlockRenderer(t.Context(), newStdlib(t), &collectingAttacher{}, crenderer.DiagramConfig{}, ""),
 	})
 	assertWellFormed(t, actual)
 
@@ -213,4 +245,16 @@ func TestFencedCodeBlockDiagramLanguagesNeedTheirFeature(t *testing.T) {
 		assert.Contains(t, actual, `<ac:parameter ac:name="language">`+lang+`</ac:parameter>`)
 		assert.NotContains(t, actual, "ac:image")
 	}
+}
+
+func TestFencedCodeBlockAlias(t *testing.T) {
+	actual := fencedCode(t, "sh title run.sh")
+	assertWellFormed(t, actual)
+	assert.Contains(t, actual, `<ac:parameter ac:name="language">bash</ac:parameter>`)
+	assert.Contains(t, actual, `<ac:parameter ac:name="title">run.sh</ac:parameter>`)
+
+	// The language given as an attribute class is mapped too.
+	actual = fencedCode(t, "{.sh}")
+	assertWellFormed(t, actual)
+	assert.Contains(t, actual, `<ac:parameter ac:name="language">bash</ac:parameter>`)
 }

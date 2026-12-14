@@ -1,13 +1,13 @@
-package mark
+package markdown
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,11 +22,12 @@ func compileBeside(t *testing.T, source string, files map[string]string) (string
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 	}
 
-	std, err := stdlib.New(nil)
+	std, err := stdlib.New(context.Background(), nil)
 	require.NoError(t, err)
 
 	out, _, err := CompileMarkdown(
-		[]byte(source), std, filepath.Join(dir, "doc.md"), types.MarkConfig{},
+		t.Context(),
+		[]byte(source), std, filepath.Join(dir, "doc.md"), Options{},
 	)
 
 	return out, err

@@ -1,13 +1,55 @@
 package confluence
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// TestPutPageRestrictionsServer is the body a new page's restrictions are
+// PUT with on Server: users by username, the authenticated user added to each
+// operation that names anyone, each user once, and both operations sent.
+func TestPutPageRestrictionsServer(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/spaces":
+			http.NotFound(w, r)
+			return
+		case "/rest/api/user/current":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"username":"mark"}`))
+			return
+		}
+		var err error
+		body, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	api := NewAPI(server.URL, Options{Username: "username", Password: "password", InsecureSkipVerify: true})
+	resolved, err := api.ResolveRestrictions(context.Background(), []PageRestriction{
+		{Operation: "read", Groups: []string{"docs-readers"}},
+		{Operation: "update", Users: []string{"jdoe", "JDoe", "Mark"}},
+	})
+	require.NoError(t, err)
+	plan, err := api.PlanRestrictions(context.Background(), &PageInfo{ID: "123"}, resolved, false, true)
+	require.NoError(t, err)
+	require.NoError(t, api.ApplyInterim(context.Background(), plan))
+
+	require.JSONEq(t, `[
+		{"operation":"read","restrictions":{"user":[{"type":"known","username":"mark"}],"group":[{"type":"group","name":"docs-readers"}]}},
+		{"operation":"update","restrictions":{"user":[{"type":"known","username":"jdoe"},{"type":"known","username":"mark"}],"group":[]}}
+	]`, string(body))
+}
 
 func TestPageCache(t *testing.T) {
 	api := &API{
@@ -17,7 +59,7 @@ func TestPageCache(t *testing.T) {
 
 	space := "TEST"
 	title := "My Page"
-	pageType := "page"
+	pageType := ContentPage
 
 	// 1. Cache Hit returns cached page without network request
 	cachedPage := &PageInfo{
@@ -30,14 +72,14 @@ func TestPageCache(t *testing.T) {
 	api.pageCache[key] = cachedPage
 
 	// This must not panic (meaning it didn't use api.rest) and must return the cached page.
-	res, err := api.FindPage(space, title, pageType)
+	res, err := api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.Equal(t, cachedPage, res)
 	assert.NotSame(t, cachedPage, res) // Verify defensive copy
 
 	// 2. Cache Hit on non-existent page (cached nil result)
 	api.pageCache[key] = nil
-	res, err = api.FindPage(space, title, pageType)
+	res, err = api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.Nil(t, res)
 
@@ -54,12 +96,15 @@ func TestPageCache(t *testing.T) {
 		Type:  pageType,
 	}
 	aliasKey := pageCacheKey(space, "Alias Title", pageType)
+	cachedPage.Version = PageVersion{Number: 41, Message: "old", When: "2026-01-01T00:00:00Z", By: &User{Username: "ann"}}
 	api.pageCache[key] = cachedPage
 	api.pageCache[aliasKey] = aliasPage
 	api.pageCacheByID[cachedPage.ID] = cachedPage
 	api.updateCachedPageVersion(cachedPage.ID, 42)
 	assert.Equal(t, int64(42), api.pageCache[key].Version.Number)
 	assert.Equal(t, int64(42), api.pageCache[aliasKey].Version.Number)
+	assert.Equal(t, PageVersion{Number: 42}, api.pageCache[key].Version,
+		"the time, author and message of the version before are not the new one's")
 
 	// 5. Concurrent Cache Operations
 	// Validates RWMutex under concurrent goroutines using tight loops to create contention.
@@ -71,7 +116,7 @@ func TestPageCache(t *testing.T) {
 		done <- true
 	}()
 	for i := 0; i < 1000; i++ {
-		_, err = api.FindPage(space, title, pageType)
+		_, err = api.FindPage(context.Background(), space, title, pageType)
 		assert.NoError(t, err)
 	}
 	<-done
@@ -102,21 +147,21 @@ func TestPageCacheFindPageMissAndHit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	api := NewAPI(server.URL, "username", "password", true)
+	api := NewAPI(server.URL, Options{Username: "username", Password: "password", InsecureSkipVerify: true})
 
 	space := "TEST"
 	title := "My Page"
-	pageType := "page"
+	pageType := ContentPage
 
 	// First call: cache miss, triggers HTTP request to server
-	res1, err := api.FindPage(space, title, pageType)
+	res1, err := api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.NotNil(t, res1)
 	assert.Equal(t, "12345", res1.ID)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&callCount))
 
 	// Second call: cache hit, should NOT trigger HTTP request
-	res2, err := api.FindPage(space, title, pageType)
+	res2, err := api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.NotNil(t, res2)
 	assert.Equal(t, "12345", res2.ID)
@@ -134,20 +179,20 @@ func TestPageCacheFindPageNegativeCache(t *testing.T) {
 	}))
 	defer server.Close()
 
-	api := NewAPI(server.URL, "username", "password", true)
+	api := NewAPI(server.URL, Options{Username: "username", Password: "password", InsecureSkipVerify: true})
 
 	space := "TEST"
 	title := "Missing Page"
-	pageType := "page"
+	pageType := ContentPage
 
 	// First call: cache miss, returns nil
-	res1, err := api.FindPage(space, title, pageType)
+	res1, err := api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.Nil(t, res1)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&callCount))
 
 	// Second call: cache hit, returns nil without network call
-	res2, err := api.FindPage(space, title, pageType)
+	res2, err := api.FindPage(context.Background(), space, title, pageType)
 	assert.NoError(t, err)
 	assert.Nil(t, res2)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&callCount))
@@ -171,7 +216,7 @@ func TestPageCacheZeroValueAPI(t *testing.T) {
 	api2.pageCacheMutex.Unlock()
 }
 
-// TestIsCloudHost pins the host classification the IsCloud fast path relies on.
+// TestIsCloudHost pins the host classification the Cloud fast path relies on.
 // The gateway host matters because scoped API tokens can only be used against
 // it, and the dot-boundary cases matter because a bare suffix check accepted
 // hosts like "notatlassian.net" and sent self-hosted instances down the Cloud
@@ -189,7 +234,7 @@ func TestIsCloudHost(t *testing.T) {
 		"deep.nested.atlassian.net", // more than one label deep
 	}
 	for _, host := range cloud {
-		assert.True(t, isCloudHost(host), "%q should be recognised as Cloud", host)
+		assert.True(t, IsCloudHost(host), "%q should be recognised as Cloud", host)
 	}
 
 	notCloud := []string{
@@ -202,7 +247,7 @@ func TestIsCloudHost(t *testing.T) {
 		"",
 	}
 	for _, host := range notCloud {
-		assert.False(t, isCloudHost(host), "%q should not be recognised as Cloud", host)
+		assert.False(t, IsCloudHost(host), "%q should not be recognised as Cloud", host)
 	}
 }
 

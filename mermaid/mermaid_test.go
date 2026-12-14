@@ -12,8 +12,11 @@ import (
 	"time"
 
 	mermaid "github.com/dreampuf/mermaid.go"
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/chrome"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/chrome"
+	"github.com/kovetskiy/mark/v17/diagram"
+	"github.com/kovetskiy/mark/v17/imageformat"
+	"github.com/kovetskiy/mark/v17/internal/diagramtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +42,7 @@ func TestExtractMermaidImage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ProcessMermaidLocally(tt.name, tt.markdown, tt.scale)
+			got, err := engine.Render(context.Background(), tt.name, tt.markdown, Options{Scale: tt.scale})
 			if !tt.wantErr(t, err, fmt.Sprintf("processMermaidLocally(%v, %v)", tt.name, string(tt.markdown))) {
 				return
 			}
@@ -66,14 +69,15 @@ func TestExtractMermaidImage(t *testing.T) {
 // therefore kept: before mermaid.go classified its failures, every bad diagram
 // in a run tore Chrome down and made the next one pay a relaunch.
 func TestInvalidDiagramKeepsEngine(t *testing.T) {
-	before, err := getMermaidEngine()
+	before, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 
-	_, err = ProcessMermaidLocally("invalid", []byte("this is not a mermaid diagram"), 1.0)
+	_, err = engine.Render(context.Background(), "invalid", []byte("this is not a mermaid diagram"), Options{Scale: 1.0})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, mermaid.ErrRenderException)
+	diagramtest.RequireKind(t, err, diagram.Mermaid, "invalid", diagram.KindInvalid)
 
-	after, err := getMermaidEngine()
+	after, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 	assert.Same(t, before, after)
 }
@@ -103,12 +107,12 @@ func TestPNGBoundsAreMeasuredFromTheDrawing(t *testing.T) {
 func TestPNGBoundsMeasureWhatIsCaptured(t *testing.T) {
 	diagram := "sequenceDiagram\n Alice->>Bob: Hello\n Bob-->>Alice: Hi back"
 
-	svg, err := renderSVG("measure", diagram, false)
+	svg, err := engine.renderSVG(context.Background(), "measure", diagram, false)
 	require.NoError(t, err)
 
 	width, height := extractSVGDimensions(svg)
 
-	png, err := ProcessMermaidLocally("measure", []byte(diagram), 1)
+	png, err := engine.Render(context.Background(), "measure", []byte(diagram), Options{Scale: 1})
 	require.NoError(t, err)
 
 	// Within a pixel: the box model is a whole number and the SVG's size need
@@ -130,15 +134,16 @@ func TestPNGBoundsMeasureWhatIsCaptured(t *testing.T) {
 // for the next diagram. A small diagram at a large scale is the cheapest way to
 // ask for far too much.
 func TestOversizedPNGIsRefusedAndKeepsEngine(t *testing.T) {
-	before, err := getMermaidEngine()
+	before, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 
-	_, err = ProcessMermaidLocally("huge", []byte("graph TD;\n A-->B;"), 1000)
+	_, err = engine.Render(context.Background(), "huge", []byte("graph TD;\n A-->B;"), Options{Scale: 1000})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, chrome.ErrRasterRefused)
 	assert.Contains(t, err.Error(), "lower the scale")
+	diagramtest.RequireKind(t, err, diagram.Mermaid, "huge", diagram.KindRefused)
 
-	after, err := getMermaidEngine()
+	after, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 	assert.Same(t, before, after)
 }
@@ -150,10 +155,10 @@ func TestOversizedPNGIsRefusedAndKeepsEngine(t *testing.T) {
 func TestScaleZeroIsTheDefault(t *testing.T) {
 	diagram := []byte("graph TD;\n A-->B;")
 
-	unset, err := ProcessMermaidLocally("unset", diagram, 0)
+	unset, err := engine.Render(context.Background(), "unset", diagram, Options{})
 	require.NoError(t, err)
 
-	one, err := ProcessMermaidLocally("one", diagram, 1)
+	one, err := engine.Render(context.Background(), "one", diagram, Options{Scale: 1})
 	require.NoError(t, err)
 
 	assert.Equal(t, one.Checksum, unset.Checksum)
@@ -165,13 +170,15 @@ func TestScaleZeroIsTheDefault(t *testing.T) {
 // and cost it its life. Refused before anything is drawn, for either output.
 func TestScaleRefusesWhatIsNotAScale(t *testing.T) {
 	for _, scale := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
-		_, err := ProcessMermaidLocally("png", []byte("graph TD;\n A-->B;"), scale)
+		_, err := engine.Render(context.Background(), "png", []byte("graph TD;\n A-->B;"), Options{Scale: scale})
 		require.Error(t, err, "a scale of %v is not one", scale)
 		assert.Contains(t, err.Error(), "invalid mermaid scale")
+		diagramtest.RequireNoFailure(t, err)
 
-		_, err = ProcessMermaidSVG("svg", []byte("graph TD;\n A-->B;"), scale)
+		_, err = engine.Render(context.Background(), "svg", []byte("graph TD;\n A-->B;"), Options{Output: imageformat.SVG, Scale: scale})
 		require.Error(t, err, "a scale of %v is not one for an SVG either", scale)
 		assert.Contains(t, err.Error(), "invalid mermaid scale")
+		diagramtest.RequireNoFailure(t, err)
 	}
 }
 
@@ -180,7 +187,7 @@ func TestScaleRefusesWhatIsNotAScale(t *testing.T) {
 // here: the context one bounds the wait for a turn on the page, the engine one
 // bounds the render itself.
 func TestRenderTimeoutKeepsEngine(t *testing.T) {
-	before, err := getMermaidEngine()
+	before, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 
 	original := renderTimeout
@@ -191,26 +198,51 @@ func TestRenderTimeoutKeepsEngine(t *testing.T) {
 	renderTimeout = time.Nanosecond
 	before.SetRenderTimeout(time.Nanosecond)
 
-	_, err = ProcessMermaidLocally("timeout", []byte("graph TD;\n A-->B;"), 1.0)
+	_, err = engine.Render(context.Background(), "timeout", []byte("graph TD;\n A-->B;"), Options{Scale: 1.0})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	diagramtest.RequireKind(t, err, diagram.Mermaid, "timeout", diagram.KindTimeout)
 
 	renderTimeout = original
 	before.SetRenderTimeout(original)
 
-	after, err := getMermaidEngine()
+	after, err := engine.renderers().Get(t.Context())
 	require.NoError(t, err)
 	assert.Same(t, before, after)
 
-	got, err := ProcessMermaidLocally("after-timeout", []byte("graph TD;\n A-->B;"), 1.0)
+	got, err := engine.Render(context.Background(), "after-timeout", []byte("graph TD;\n A-->B;"), Options{Scale: 1.0})
 	require.NoError(t, err)
 	assert.NotEmpty(t, got.FileBytes)
 }
 
-// TestProcessMermaidSVG covers the other thing a diagram can be published as:
+// TestRenderStoppedByTheCallerKeepsEngine: a render whose context the caller
+// ended fails with that, and leaves the engine for the next diagram.
+func TestRenderStoppedByTheCallerKeepsEngine(t *testing.T) {
+	before, err := engine.renderers().Get(t.Context())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err = engine.Render(ctx, "stopped", []byte("graph TD;\n A-->B;"), Options{})
+	diagramtest.RequireNoFailure(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+
+	after, err := engine.renderers().Get(t.Context())
+	require.NoError(t, err)
+	assert.Same(t, before, after)
+}
+
+func TestRenderRefusesAnUnknownFormat(t *testing.T) {
+	_, err := engine.Render(t.Context(), "gif", []byte("graph TD;\n A-->B;"), Options{Output: "gif"})
+	require.ErrorContains(t, err, `unknown mermaid output "gif"`)
+	diagramtest.RequireNoFailure(t, err)
+}
+
+// TestRenderSVG covers the other thing a diagram can be published as:
 // the drawing itself rather than a picture of it.
-func TestProcessMermaidSVG(t *testing.T) {
-	got, err := ProcessMermaidSVG("svgtest", []byte("graph TD;\n A-->B;"), 1.0)
+func TestRenderSVG(t *testing.T) {
+	got, err := engine.Render(context.Background(), "svgtest", []byte("graph TD;\n A-->B;"), Options{Output: imageformat.SVG, Scale: 1.0})
 	require.NoError(t, err)
 
 	assert.Equal(t, "svgtest.svg", got.Filename)
@@ -221,11 +253,11 @@ func TestProcessMermaidSVG(t *testing.T) {
 	assertPixelSize(t, got.Width, got.Height)
 }
 
-// TestProcessMermaidWithBundle covers --mermaid-bundle: the same SVG, with the
+// TestRenderBundledSVG covers --mermaid-bundle: the same SVG, with the
 // diagram's own source kept in it, so that what was published can be opened and
 // edited again without the document it came from.
-func TestProcessMermaidWithBundle(t *testing.T) {
-	got, err := ProcessMermaidWithBundle("bundletest", []byte("graph TD;\n A-->B;"), 1.0)
+func TestRenderBundledSVG(t *testing.T) {
+	got, err := engine.Render(context.Background(), "bundletest", []byte("graph TD;\n A-->B;"), Options{Output: imageformat.SVG, Scale: 1.0, Bundle: true})
 	require.NoError(t, err)
 
 	assert.Equal(t, "bundletest.svg", got.Filename)
@@ -245,13 +277,18 @@ func TestProcessMermaidWithBundle(t *testing.T) {
 func TestSVGChecksumsDifferByBundle(t *testing.T) {
 	diagram := []byte("graph TD;\n A-->B;")
 
-	plain, err := ProcessMermaidSVG("chk", diagram, 1.0)
+	plain, err := engine.Render(context.Background(), "chk", diagram, Options{Output: imageformat.SVG, Scale: 1.0})
 	require.NoError(t, err)
 
-	bundled, err := ProcessMermaidWithBundle("chk", diagram, 1.0)
+	bundled, err := engine.Render(context.Background(), "chk", diagram, Options{Output: imageformat.SVG, Scale: 1.0, Bundle: true})
 	require.NoError(t, err)
 
 	assert.NotEqual(t, plain.Checksum, bundled.Checksum)
+
+	// Pinned: the checksum names the attachment already on the page, so a
+	// change here re-uploads every published diagram.
+	assert.Equal(t, "cd2b2f687d017d6e44abe3222a27b03cfc0483166d1e8ed7cfb099add1d14be4", plain.Checksum)
+	assert.Equal(t, "40d8ae24f05331a400b4baf73c216710b7b242e832af91c308e62b3035541cbf", bundled.Checksum)
 }
 
 // TestExtractSVGDimensions covers the sizes an SVG can state, and the one it
@@ -412,7 +449,7 @@ func descContent(document string) (string, bool) {
 // cap then overrides -- and the file states no size of its own for mark to ask
 // with.
 func TestSVGStatesItsOwnSizeUncapped(t *testing.T) {
-	got, err := ProcessMermaidSVG("uncapped", []byte("graph TD;\n A-->B;"), 1.0)
+	got, err := engine.Render(context.Background(), "uncapped", []byte("graph TD;\n A-->B;"), Options{Output: imageformat.SVG, Scale: 1.0})
 	require.NoError(t, err)
 
 	// The root element, not the whole file: mermaid ships a stylesheet inside
@@ -440,7 +477,7 @@ func TestSVGIsUncappedForEveryKindOfDiagram(t *testing.T) {
 
 	for name, source := range diagrams {
 		t.Run(name, func(t *testing.T) {
-			got, err := ProcessMermaidSVG(name, []byte(source), 1.0)
+			got, err := engine.Render(context.Background(), name, []byte(source), Options{Output: imageformat.SVG, Scale: 1.0})
 			require.NoError(t, err)
 
 			assert.NotContains(t, svgRootElement(t, got.FileBytes), "max-width")
@@ -456,10 +493,10 @@ func TestSVGIsUncappedForEveryKindOfDiagram(t *testing.T) {
 func TestSVGScaleMultipliesWhatThePageShowsAndNotTheFile(t *testing.T) {
 	diagram := []byte("graph TD;\n A-->B;")
 
-	plain, err := ProcessMermaidSVG("scaled", diagram, 1.0)
+	plain, err := engine.Render(context.Background(), "scaled", diagram, Options{Output: imageformat.SVG, Scale: 1.0})
 	require.NoError(t, err)
 
-	scaled, err := ProcessMermaidSVG("scaled", diagram, 2.0)
+	scaled, err := engine.Render(context.Background(), "scaled", diagram, Options{Output: imageformat.SVG, Scale: 2.0})
 	require.NoError(t, err)
 
 	assert.Equal(t, plain.Checksum, scaled.Checksum, "the drawing did not change")
@@ -540,15 +577,15 @@ func svgRootElement(t *testing.T, document []byte) string {
 	}
 }
 
-// TestProcessMermaidFlattensASlashInTheTitle: the page refers to an attachment
+// TestRenderFlattensASlashInTheTitle: the page refers to an attachment
 // by its filename with any "/" flattened, so the file has to be uploaded under
 // that name too, or a diagram titled Auth/Login is a broken image.
-func TestProcessMermaidFlattensASlashInTheTitle(t *testing.T) {
-	svg, err := ProcessMermaidSVG("Auth/Login", []byte("graph TD;\n A-->B;"), 1.0)
+func TestRenderFlattensASlashInTheTitle(t *testing.T) {
+	svg, err := engine.Render(context.Background(), "Auth/Login", []byte("graph TD;\n A-->B;"), Options{Output: imageformat.SVG, Scale: 1.0})
 	require.NoError(t, err)
 	assert.Equal(t, "Auth_Login.svg", svg.Filename)
 
-	png, err := ProcessMermaidLocally("Auth/Login", []byte("graph TD;\n A-->B;"), 1.0)
+	png, err := engine.Render(context.Background(), "Auth/Login", []byte("graph TD;\n A-->B;"), Options{Scale: 1.0})
 	require.NoError(t, err)
 	assert.Equal(t, "Auth_Login.png", png.Filename)
 }

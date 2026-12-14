@@ -25,7 +25,7 @@ func extractWithFrontMatter(t *testing.T, frontMatter string) (*Meta, string) {
 
 	document := "---\nspace: DOCS\ntitle: Doc\n" + frontMatter + "---\n\nBody.\n"
 
-	meta, _, err := ExtractMeta([]byte(document), "", false, false, "doc.md", nil, false, "", true)
+	meta, _, err := ExtractMeta([]byte(document), ExtractOptions{Filename: "doc.md", FrontMatter: true})
 	require.NoError(t, err)
 
 	return meta, logged.String()
@@ -117,7 +117,7 @@ func TestFrontMatterSaysNothingAboutWhatItRead(t *testing.T) {
 // where a document need not be a file.
 func TestFrontMatterWarningNamesTheDocument(t *testing.T) {
 	_, logged := extractWithFrontMatter(t, "draft: true\n")
-	assert.Contains(t, logged, "doc.md: front matter key")
+	assert.Contains(t, logged, "doc.md:4: front matter key")
 
 	var buffer bytes.Buffer
 
@@ -128,7 +128,7 @@ func TestFrontMatterWarningNamesTheDocument(t *testing.T) {
 
 	_, _, err := ExtractMeta(
 		[]byte("---\nspace: DOCS\ntitle: Doc\ndraft: true\n---\n\nBody.\n"),
-		"", false, false, "", nil, false, "", true,
+		ExtractOptions{FrontMatter: true},
 	)
 	require.NoError(t, err)
 

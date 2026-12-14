@@ -1,6 +1,7 @@
 package report
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -9,7 +10,7 @@ import (
 )
 
 func TestParseFormat(t *testing.T) {
-	for value, expected := range map[string]string{
+	for value, expected := range map[string]Format{
 		"": FormatURL, "url": FormatURL, "json": FormatJSON,
 		"github": FormatGitHub, " GitHub ": FormatGitHub,
 	} {
@@ -49,7 +50,7 @@ func TestGitHubAnnotatesTheFile(t *testing.T) {
 	r := New()
 	r.AddPage(Page{File: "docs/a.md", Status: StatusPublished, Title: "A", URL: "https://example/x/1"})
 	r.AddPage(Page{File: "docs/b.md", Status: StatusFailed, Reason: "unable to compile markdown"})
-	r.AddPage(Page{File: "docs/c.md", Status: StatusSkipped, Reason: "the document is not synchronized"})
+	r.AddPage(Page{File: "docs/c.md", Status: StatusSkipped, Reason: "edited in Confluence since mark published it"})
 
 	var out strings.Builder
 	require.NoError(t, r.Write(&out, FormatGitHub))
@@ -58,7 +59,23 @@ func TestGitHubAnnotatesTheFile(t *testing.T) {
 	require.Len(t, lines, 3)
 	assert.Equal(t, `::notice file=docs/a.md::published "A" to https://example/x/1`, lines[0])
 	assert.Equal(t, "::error file=docs/b.md::unable to compile markdown", lines[1])
-	assert.Equal(t, "::warning file=docs/c.md::the document is not synchronized", lines[2])
+	assert.Equal(t, "::warning file=docs/c.md::edited in Confluence since mark published it", lines[2])
+}
+
+// TestGitHubLeavesOutAnUnsynchronizedDocument: a document that opted out of
+// publishing was skipped on purpose, so the pull request is not told about it.
+// The json report still lists it.
+func TestGitHubLeavesOutAnUnsynchronizedDocument(t *testing.T) {
+	r := New()
+	r.AddPage(Page{File: "docs/draft.md", Status: StatusSkipped, Reason: ReasonNotSynchronized})
+
+	var out strings.Builder
+	require.NoError(t, r.Write(&out, FormatGitHub))
+	assert.Empty(t, out.String())
+
+	out.Reset()
+	require.NoError(t, r.Write(&out, FormatJSON))
+	assert.Contains(t, out.String(), ReasonNotSynchronized)
 }
 
 // TestGitHubAnnotatesAWarningAgainstAPageThatPublished covers a document that
@@ -181,5 +198,117 @@ func TestGitHubSaysWhatADryRunWouldDo(t *testing.T) {
 
 	assert.Equal(t,
 		"::notice file=docs/a.md::would create \"A\"\n::notice file=docs/b.md::would update \"B\"\n",
+		out.String())
+}
+
+// TestGitHubAnnotatesOnlyTheWarningsOfAPageNothingWasPublishedFor: a compile
+// or a dry run that compares nothing did nothing to a page worth a notice, but
+// the warnings it found are what a pull request gate runs it for.
+func TestGitHubAnnotatesOnlyTheWarningsOfAPageNothingWasPublishedFor(t *testing.T) {
+	r := New()
+	r.AddPage(Page{
+		File: "docs/a.md", Status: StatusCompiled, Title: "A",
+		WarningDetails: []Warning{{Kind: WarningStrandedHeader, File: "docs/a.md", Line: 7, Message: "stranded"}},
+	})
+	r.AddPage(Page{
+		File: "docs/b.md", Status: StatusWouldPublish, Title: "B",
+		WarningDetails: []Warning{{Kind: WarningUnknownKey, File: "docs/b.md", Line: 2, Message: "unknown"}},
+	})
+	r.AddPage(Page{File: "docs/c.md", Status: StatusCompiled, Title: "C"})
+
+	var out strings.Builder
+	require.NoError(t, r.Write(&out, FormatGitHub))
+
+	assert.Equal(t,
+		"::warning file=docs/a.md,line=7::stranded\n::warning file=docs/b.md,line=2::unknown\n",
+		out.String())
+}
+
+// TestSetSourcesAnnotatesTheSource: a generated document is annotated against
+// the file it was generated from, orphans included, and against its own file
+// when it has no source; a nil source leaves them alone.
+func TestSetSourcesAnnotatesTheSource(t *testing.T) {
+	r := New()
+	r.AddPage(Page{File: "build/a.md", Status: StatusFailed, Reason: "broken"})
+	r.AddPage(Page{File: "build/b.md", Status: StatusFailed, Reason: "also broken"})
+	r.AddOrphan(Orphan{File: "build/gone.md", Title: "Gone", Action: OnOrphanReport})
+
+	r.SetSources(func(file string) string {
+		if file == "build/b.md" {
+			return ""
+		}
+
+		return strings.Replace(file, "build/", "src/", 1)
+	})
+	r.SetSources(nil)
+
+	var out strings.Builder
+	require.NoError(t, r.Write(&out, FormatGitHub))
+
+	assert.Equal(t,
+		"::error file=src/a.md::broken\n"+
+			"::error file=build/b.md::also broken\n"+
+			"::warning file=src/gone.md::page \"Gone\" has no source file\n",
+		out.String())
+}
+
+// TestJSONKeepsTheFileBesideItsSource: the source is added, never put in place
+// of the file mark read.
+func TestJSONKeepsTheFileBesideItsSource(t *testing.T) {
+	r := New()
+	r.AddPage(Page{File: "build/a.md", Status: StatusPublished})
+	r.AddPage(Page{File: "build/b.md", Status: StatusPublished})
+	r.SetSources(func(file string) string {
+		if file == "build/b.md" {
+			return file
+		}
+
+		return "src/a.md.tmpl"
+	})
+
+	var out strings.Builder
+	require.NoError(t, r.Write(&out, FormatJSON))
+
+	var parsed Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &parsed))
+	require.Len(t, parsed.Pages, 2)
+	assert.Equal(t, "build/a.md", parsed.Pages[0].File)
+	assert.Equal(t, "src/a.md.tmpl", parsed.Pages[0].Source)
+	assert.Equal(t, 1, strings.Count(out.String(), `"source"`), "a page that is its own source has no source field")
+	assert.Equal(t, StatusPublished, r.StatusOf("build/a.md"), "pages are still found by the file mark read")
+}
+
+func TestSourceOf(t *testing.T) {
+	source := func(file string) string {
+		if file == "build/a.md" {
+			return "src/a.md.tmpl"
+		}
+
+		return file
+	}
+
+	assert.Equal(t, "src/a.md.tmpl", SourceOf("build/a.md", source))
+	assert.Empty(t, SourceOf("docs/b.md", source), "a file that is its own source has none")
+	assert.Empty(t, SourceOf("build/a.md", nil))
+}
+
+// TestUntrackedSpaceIsReported: a space published to without its page
+// manifest is in the JSON report, and a warning of the run in the github one.
+func TestUntrackedSpaceIsReported(t *testing.T) {
+	r := New()
+	r.AddUntracked(Untracked{Space: "DOCS", ManifestPage: "Handbook"})
+
+	var out strings.Builder
+	require.NoError(t, r.Write(&out, FormatJSON))
+	var parsed struct {
+		Untracked []map[string]string `json:"untracked"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &parsed))
+	assert.Equal(t, []map[string]string{{"space": "DOCS", "manifestPage": "Handbook"}}, parsed.Untracked)
+
+	out.Reset()
+	require.NoError(t, r.Write(&out, FormatGitHub))
+	assert.Equal(t,
+		"::warning::space \"DOCS\" was published untracked: no page mapping was saved on its manifest page \"Handbook\"\n",
 		out.String())
 }

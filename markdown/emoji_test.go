@@ -1,21 +1,21 @@
-package mark_test
+package markdown_test
 
 import (
+	"context"
 	"testing"
 
-	mark "github.com/kovetskiy/mark/v16/markdown"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	"github.com/kovetskiy/mark/v16/types"
+	"github.com/kovetskiy/mark/v17/markdown"
+	"github.com/kovetskiy/mark/v17/stdlib"
 	"github.com/stretchr/testify/assert"
 )
 
-func compileEmoji(t *testing.T, markdown string, features ...string) string {
+func compileEmoji(t *testing.T, source string, features ...string) string {
 	t.Helper()
 
-	lib, err := stdlib.New(nil)
+	lib, err := stdlib.New(context.Background(), nil)
 	assert.NoError(t, err)
 
-	actual, _, err := mark.CompileMarkdown([]byte(markdown), lib, "testdata/test.md", types.MarkConfig{
+	actual, _, err := markdown.CompileMarkdown(t.Context(), []byte(source), lib, "testdata/test.md", markdown.Options{
 		Features: features,
 	})
 	assert.NoError(t, err)

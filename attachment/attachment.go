@@ -2,6 +2,7 @@ package attachment
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
@@ -19,23 +21,38 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bmatcuk/doublestar/v4"
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/vfs"
-	"github.com/rs/zerolog/log"
-)
+	"github.com/kovetskiy/mark/v17/internal/fspath"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
 
-const (
-	AttachmentChecksumPrefix = `mark:checksum: `
+	"github.com/bmatcuk/doublestar/v4"
 )
 
 // FlattenFilename returns the name an attachment called name is uploaded and
 // referred to by. An attachment has no directory, so a "/" -- in a path, or in a
-// diagram's title -- becomes "_". The ac:image and ac:link templates flatten the
-// name the same way, through this function, so what a page names is always
-// what was uploaded.
+// diagram's title -- becomes "_".
 func FlattenFilename(name string) string {
 	return strings.ReplaceAll(name, "/", "_")
+}
+
+// UploadName returns the name the file a document refers to as reference is
+// uploaded under. The ac:image and ac:link templates name it the same way,
+// through this function, so what a page names is always what was uploaded.
+func UploadName(reference string) string {
+	return FlattenFilename(cleanReference(reference))
+}
+
+// cleanReference returns the one spelling of a file reference: "./x", "a//x"
+// and "a/../x" are the file "x" names, and have to be one attachment with one
+// name. A reference that cleans down to no name at all, "." or "/", is kept as
+// written.
+func cleanReference(reference string) string {
+	// On Windows a backslash separates, as filepath.Join opening the file does.
+	cleaned := path.Clean(filepath.ToSlash(reference))
+	if cleaned == "." || cleaned == "/" {
+		return reference
+	}
+
+	return cleaned
 }
 
 type Attachment struct {
@@ -60,247 +77,42 @@ type Attacher interface {
 	Attach(Attachment)
 }
 
-// ResolveAttachments uploads the given attachments to the page, skipping any
-// whose checksum already matches what is stored remotely.
-//
-// It fetches the page's current attachment list itself. Callers that resolve
-// attachments more than once for the same page -- as mark does, first for
-// declared attachments and then for diagrams discovered while rendering --
-// should use ResolveAttachmentsWithRemotes to avoid re-fetching a list they
-// already hold.
-func ResolveAttachments(
-	api *confluence.API,
-	page *confluence.PageInfo,
-	attachments []Attachment,
-) ([]Attachment, error) {
-	remotes, err := api.GetAttachments(page.ID)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get attachments for page %s: %w", page.ID, err)
+// Filenames holds the attachment each upload name went to first.
+type Filenames map[string]Attachment
+
+// Claim gives attachment its Filename unless another holds it already, and
+// reports whether one did. A different file holding it is an error: one upload
+// would serve both.
+func (f Filenames) Claim(attachment Attachment) (bool, error) {
+	held, taken := f[attachment.Filename]
+	if !taken {
+		f[attachment.Filename] = attachment
+
+		return false, nil
 	}
 
-	resolved, _, err := ResolveAttachmentsWithRemotes(api, page, attachments, remotes)
-	return resolved, err
-}
-
-// Pending returns the attachments that ResolveAttachmentsWithRemotes would
-// upload against remotes -- created, or updated because their checksum
-// differs -- without uploading anything, and refuses what it would refuse.
-// Alongside them come the ones it would keep as they are, with the link the
-// remote they match already has.
-//
-// It is what a dry run asks: the same decision a real run makes, from the same
-// list, so the two cannot disagree about which files would be sent.
-func Pending(
-	attachments []Attachment,
-	remotes []confluence.AttachmentInfo,
-) (existing, pending []Attachment, err error) {
-	existing, creating, updating, _, err := classify(attachments, remotes)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return existing, append(creating, updating...), nil
-}
-
-// classify sorts attachments by what uploading them against remotes takes:
-// nothing, a create, or an update. Repeats of a filename come back apart, as
-// splitByFilename returns them. Checksums not already set are computed in
-// place.
-func classify(
-	attachments []Attachment,
-	remotes []confluence.AttachmentInfo,
-) (existing, creating, updating, duplicates []Attachment, err error) {
-	for i := range attachments {
-		// Skip checksum computation if already set (e.g. by mermaid/d2 renderers
-		// which use the source content as the stable checksum rather than the
-		// rendered PNG bytes, which may be non-deterministic across environments).
-		if attachments[i].Checksum != "" {
-			continue
-		}
-
-		checksum, err := GetChecksum(bytes.NewReader(attachments[i].FileBytes))
-		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("unable to get checksum for attachment %q: %w", attachments[i].Name, err)
-		}
-
-		attachments[i].Checksum = checksum
-	}
-
-	unique, duplicates, err := splitByFilename(attachments)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	existing = []Attachment{}
-	creating = []Attachment{}
-	updating = []Attachment{}
-	for _, attachment := range unique {
-		var found bool
-		var same bool
-		for _, remote := range remotes {
-			if remote.Filename == attachment.Filename {
-				same = attachment.Checksum == strings.TrimPrefix(
-					remote.Metadata.Comment,
-					AttachmentChecksumPrefix,
-				)
-
-				attachment.ID = remote.ID
-				attachment.Link = path.Join(
-					remote.Links.Context,
-					remote.Links.Download,
-				)
-
-				found = true
-
-				break
-			}
-		}
-
-		if found {
-			if same {
-				existing = append(existing, attachment)
-			} else {
-				updating = append(updating, attachment)
-			}
-		} else {
-			creating = append(creating, attachment)
-		}
-	}
-
-	return existing, creating, updating, duplicates, nil
-}
-
-// ResolveAttachmentsWithRemotes is ResolveAttachments against an
-// already-fetched remote attachment list. It returns the resolved attachments
-// and an updated remote list that includes anything created or updated by this
-// call, so a subsequent call can be made without another round-trip.
-func ResolveAttachmentsWithRemotes(
-	api *confluence.API,
-	page *confluence.PageInfo,
-	attachments []Attachment,
-	remotes []confluence.AttachmentInfo,
-) ([]Attachment, []confluence.AttachmentInfo, error) {
-	existing, creating, updating, duplicates, err := classify(attachments, remotes)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	for i, attachment := range creating {
-		log.Info().Msgf("creating attachment: %q", attachment.Name)
-
-		info, err := api.CreateAttachment(
-			page.ID,
-			attachment.Filename,
-			AttachmentChecksumPrefix+attachment.Checksum,
-			bytes.NewReader(attachment.FileBytes),
+	if !same(held, attachment) {
+		return false, fmt.Errorf(
+			"attachments %q and %q would both be uploaded as %q but differ",
+			held.Name, attachment.Name, attachment.Filename,
 		)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to create attachment %q: %w", attachment.Name, err)
-		}
-
-		attachment.ID = info.ID
-		attachment.Link = path.Join(
-			info.Links.Context,
-			info.Links.Download,
-		)
-
-		creating[i] = attachment
-		remotes = append(remotes, info)
 	}
 
-	for i, attachment := range updating {
-		log.Info().Msgf("updating attachment: %q", attachment.Name)
-
-		info, err := api.UpdateAttachment(
-			page.ID,
-			attachment.ID,
-			attachment.Filename,
-			AttachmentChecksumPrefix+attachment.Checksum,
-			bytes.NewReader(attachment.FileBytes),
-		)
-		if err != nil {
-			return nil, nil, fmt.Errorf("unable to update attachment %q: %w", attachment.Name, err)
-		}
-
-		attachment.Link = path.Join(
-			info.Links.Context,
-			info.Links.Download,
-		)
-
-		updating[i] = attachment
-
-		// Reflect the new checksum so a later call against this same list sees
-		// the attachment as current rather than re-uploading it.
-		for j := range remotes {
-			if remotes[j].Filename == attachment.Filename {
-				remotes[j].Metadata.Comment = AttachmentChecksumPrefix + attachment.Checksum
-				break
-			}
-		}
-	}
-
-	for i := range existing {
-		log.Info().Msgf("keeping unmodified attachment: %q", existing[i].Name)
-	}
-
-	attachments = []Attachment{}
-	attachments = append(attachments, existing...)
-	attachments = append(attachments, creating...)
-	attachments = append(attachments, updating...)
-
-	// A repeat is the file that was just uploaded or kept under the same name,
-	// so it points where the first one does. It stays in the list because its
-	// Replace may be what a link in the document is resolved by.
-	byFilename := make(map[string]Attachment, len(attachments))
-	for _, attachment := range attachments {
-		byFilename[attachment.Filename] = attachment
-	}
-	for _, duplicate := range duplicates {
-		resolved := byFilename[duplicate.Filename]
-		duplicate.ID = resolved.ID
-		duplicate.Link = resolved.Link
-		attachments = append(attachments, duplicate)
-	}
-
-	return attachments, remotes, nil
+	return true, nil
 }
 
-// splitByFilename separates the first attachment for each Filename from the
-// ones after it.
-//
-// A document that links or embeds the same file twice hands it over twice, and
-// the remotes are compared against once, before anything is uploaded: on a page
-// that does not have the file yet, both copies would be created, and Confluence
-// refuses the second because the first now holds the name. Only the first is
-// uploaded; every link renders the same ri:filename, so it serves them all.
-//
-// Two different files can land on one name too -- "a/b_c.txt" and "a_b/c.txt"
-// both flatten to "a_b_c.txt" -- and one upload would then serve the wrong one
-// under a link that reads as right. That is refused rather than guessed at.
-func splitByFilename(attachments []Attachment) ([]Attachment, []Attachment, error) {
-	first := make(map[string]Attachment, len(attachments))
-	var unique, duplicates []Attachment
-	for _, attachment := range attachments {
-		kept, ok := first[attachment.Filename]
-		if !ok {
-			first[attachment.Filename] = attachment
-			unique = append(unique, attachment)
-			continue
-		}
-
-		if kept.Checksum != attachment.Checksum {
-			return nil, nil, fmt.Errorf(
-				"attachments %q and %q would both be uploaded as %q but differ",
-				kept.Name, attachment.Name, attachment.Filename,
-			)
-		}
-		duplicates = append(duplicates, attachment)
+// same reports whether a and b are one file. A checksum a renderer set is
+// taken over the diagram's source, not its bytes, so it decides where both
+// have one.
+func same(a, b Attachment) bool {
+	if a.Checksum != "" && b.Checksum != "" {
+		return a.Checksum == b.Checksum
 	}
 
-	return unique, duplicates, nil
+	return bytes.Equal(a.FileBytes, b.FileBytes)
 }
 
-func ResolveLocalAttachments(opener vfs.Opener, base string, replacements []string) ([]Attachment, error) {
+func ResolveLocalAttachments(opener Opener, base string, replacements []string) ([]Attachment, error) {
 	attachments, err := prepareAttachments(opener, base, replacements)
 	if err != nil {
 		return nil, err
@@ -323,7 +135,7 @@ func ResolveLocalAttachments(opener vfs.Opener, base string, replacements []stri
 // filename, and globbing it would publish whichever of report2.pdf,
 // report0.pdf or report4.pdf happens to sit beside it -- a different file from
 // the one the link names, under a link that reads as if it were right.
-func ResolveLocalAttachment(opener vfs.Opener, base, name string) (Attachment, error) {
+func ResolveLocalAttachment(opener Opener, base, name string) (Attachment, error) {
 	attachment, err := prepareAttachment(opener, base, name)
 	if err != nil {
 		return Attachment{}, err
@@ -350,11 +162,11 @@ func setChecksum(attachment *Attachment) error {
 }
 
 // prepareAttachements creates an array of attachement objects based on an array of filepaths
-func prepareAttachments(opener vfs.Opener, base string, replacements []string) ([]Attachment, error) {
+func prepareAttachments(opener Opener, base string, replacements []string) ([]Attachment, error) {
 	attachments := []Attachment{}
 
 	for _, name := range replacements {
-		matches, matched, err := expand(base, name)
+		matches, matched, err := expand(opener, base, name)
 		if err != nil {
 			return nil, err
 		}
@@ -387,12 +199,14 @@ func prepareAttachments(opener vfs.Opener, base string, replacements []string) (
 // character and a syntax at once -- so the answer that keeps working is the
 // right one, and the file that is genuinely missing is reported by the open
 // that follows, naming the path the author wrote.
-func expand(base, name string) (matches []string, matched bool, err error) {
+func expand(opener Opener, base, name string) (matches []string, matched bool, err error) {
 	if !hasPattern(name) {
 		return []string{name}, false, nil
 	}
 
-	found, err := doublestar.FilepathGlob(filepath.Join(base, name))
+	root := rootOf(opener)
+
+	found, err := root.glob(base, name)
 	if err != nil {
 		return nil, false, fmt.Errorf("unable to expand attachment pattern %q: %w", name, err)
 	}
@@ -423,6 +237,40 @@ func expand(base, name string) (matches []string, matched bool, err error) {
 	return matches, true, nil
 }
 
+// glob matches a pattern a document declared against the files under base.
+//
+// Only the pattern is glob syntax: base is the document's directory, and a
+// directory called "docs[1]" or "a{b" is a name. It is not escaped into the
+// pattern, because on Windows the backslash is a separator and cannot escape
+// anything; the pattern is matched in a filesystem rooted at base instead,
+// after its literal leading directories, "../" included, have moved that root.
+func glob(base, pattern string) ([]string, error) {
+	prefix, rest := splitPattern(pattern)
+	root := filepath.Join(base, filepath.FromSlash(prefix))
+
+	return globIn(os.DirFS(root), root, rest)
+}
+
+// splitPattern is pattern's literal leading directories, and the rest.
+func splitPattern(pattern string) (prefix, rest string) {
+	return doublestar.SplitPattern(path.Clean(filepath.ToSlash(pattern)))
+}
+
+// globIn matches rest in fsys, which is rooted at root, naming each match
+// from there.
+func globIn(fsys fs.FS, root, rest string) ([]string, error) {
+	found, err := doublestar.Glob(fsys, rest)
+	if err != nil {
+		return nil, err
+	}
+
+	for i, match := range found {
+		found[i] = filepath.Join(root, filepath.FromSlash(match))
+	}
+
+	return found, nil
+}
+
 // hasPattern reports whether a declared name is a pattern rather than a path.
 func hasPattern(name string) bool {
 	return strings.ContainsAny(name, "*?[{")
@@ -449,17 +297,20 @@ var ErrOutsideProject = errors.New("outside the project")
 // "/etc/id_rsa" becomes "<base>/etc/id_rsa", which is inside the project and
 // does not exist, so the check passes and the read still happens somewhere
 // else entirely.
+//
+// Root.CheckReadable is the same check held to the Root's Boundary.
 func CheckReadable(base, reference string) error {
-	path := reference
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(base, path)
-	}
-
-	return checkPath(base, path, reference)
+	return Boundary("").checkReadable(base, reference)
 }
 
-// checkAttachmentPath refuses an attachment that resolves outside both the
-// document's own directory and the directory mark is running in.
+// checkReadable is CheckReadable held to b.
+func (b Boundary) checkReadable(base, reference string) error {
+	return b.checkPath(base, fspath.Reference(base, reference), reference)
+}
+
+// checkAttachmentPath refuses an attachment that resolves outside b: by
+// default, both the document's own directory and the directory mark is
+// running in.
 //
 // A document says which files to upload, and a document is content: on a
 // repository that takes pull requests, a contributor could point an image at
@@ -469,111 +320,390 @@ func CheckReadable(base, reference string) error {
 // Upward paths themselves are ordinary -- "../images/logo.png" is how a docs
 // directory refers to shared assets, and README documents it -- so the boundary
 // is not the document's directory. It is that directory or the one mark was run
-// in, which for a run at the root of a repository is the repository.
+// in, which for a run at the root of a repository is the repository, unless a
+// Boundary draws it elsewhere.
 //
 // Both sides are resolved before the comparison, since a link committed to the
 // repository is as good as a path for reaching outside it -- and since the
 // roots have to be resolved too, or a repository reached through a symlinked
 // path would put every file in it outside itself.
-func checkAttachmentPath(base, name string) error {
-	return checkPath(base, filepath.Join(base, name), name)
+func (b Boundary) checkAttachmentPath(base, name string) error {
+	return b.checkPath(base, filepath.Join(base, name), name)
 }
 
-// checkPath holds a resolved path to the project boundary. named is what the
-// document actually wrote, which is what the reader has to go and look at.
-func checkPath(base, resolved, named string) error {
-	path := resolveDeepest(resolved)
-
-	roots := []string{resolveDeepest(base)}
-	if cwd, err := os.Getwd(); err == nil {
-		roots = append(roots, resolveDeepest(cwd))
-	}
-
-	if withinAny(path, roots) {
-		return nil
-	}
-
+// checkPath holds a resolved path to b, drawn around a document in base.
+// named is what the document actually wrote, which is what the reader has to
+// go and look at.
+//
+// The default boundary holds under every b, which only narrows it: a
+// document's author chooses what it names, and a root above the working
+// directory must not let it name more.
+func (b Boundary) checkPath(base, resolved, named string) error {
 	// Reported as the resolved absolute path: "docs/../../id_rsa" cleans down
 	// to "../id_rsa", which says less about where the file actually is than the
 	// reader needs in order to judge it.
-	return fmt.Errorf(
-		"%w: %q resolves to %s, which is outside both %q and the directory mark is "+
-			"running in; publish from a directory that contains it",
-		ErrOutsideProject, named, path, base,
-	)
-}
-
-// resolveDeepest resolves the longest leading part of a path that exists and
-// re-appends whatever is left.
-//
-// Both sides of the comparison have to be in the same terms or a directory is
-// found not to contain the file sitting in it: with mark run in
-// "/mnt/data/work" and the document named through a link as
-// "~/work/docs/x.md", "/home/me/work/docs/logo.png" is not relative to
-// "/mnt/data/work", however plainly it sits beside its own document. Symlinked
-// checkouts, bind-mounted CI workspaces and every path under macOS's /tmp
-// arrive this way.
-//
-// The deepest part rather than the whole path, because the file itself need not
-// exist: a name that is merely misspelled should be refused by the open, which
-// says so, rather than by the boundary, which would say something else.
-func resolveDeepest(path string) string {
-	path = filepath.Clean(path)
-
-	rest := ""
-	for {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			return filepath.Join(resolved, rest)
-		}
-
-		parent := filepath.Dir(path)
-		if parent == path {
-			// The root itself did not resolve; nothing is left to walk up to.
-			return filepath.Join(path, rest)
-		}
-
-		rest = filepath.Join(filepath.Base(path), rest)
-		path = parent
+	path := fspath.ResolveAbsolute(resolved)
+	if _, _, ok := fspath.WithinAny(b.dirs(base), path); ok {
+		return nil
 	}
+
+	return b.refuse(base, resolved, named, path)
 }
 
-// withinAny reports whether a path is inside any of the roots. It compares the
-// paths as it is given them; resolving one side but not the other is the bug
-// resolveDeepest exists to prevent.
-func withinAny(path string, roots []string) bool {
-	absolute, err := filepath.Abs(path)
+// refuse is checkPath's refusal of named, which resolves to path, in the
+// words of the rule it broke: the default boundary, or b.
+func (b Boundary) refuse(base, resolved, named, path string) error {
+	roots := []string{base}
+	if cwd, err := os.Getwd(); err == nil {
+		roots = append(roots, cwd)
+	}
+
+	if _, ok := within(roots, resolved); !ok || b == "" {
+		return b.outsideDefault(base, named, path)
+	}
+
+	dir := base
+	if b != BoundaryDocument {
+		dir = string(b)
+	}
+
+	return b.outside(fspath.ResolveAbsolute(dir), named, path)
+}
+
+// dirs are the directories on disk a file a document in base names may be
+// in under b, resolved as checkPath resolves the file: base under
+// BoundaryDocument; by default base and the working directory; and under a
+// boundary naming a directory, of each of those the deeper of it and that
+// directory where one is inside the other, since a file has to be inside
+// both. One inside another is left out, so at most one holds a file.
+//
+// One directory alone has no working directory beside it to catch a relative
+// base resolved apart from an absolute name, so base is made absolute before
+// it is resolved, as the file is.
+func (b Boundary) dirs(base string) []string {
+	dir := fspath.ResolveAbsolute(base)
+	if b == BoundaryDocument {
+		return []string{dir}
+	}
+
+	dirs := []string{dir}
+	if cwd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, fspath.ResolveDeepest(cwd))
+	}
+
+	if b.NamesDirectory() {
+		named := fspath.ResolveAbsolute(string(b))
+
+		var narrowed []string
+
+		for _, d := range dirs {
+			if deeper, ok := deeperOf(named, d); ok {
+				narrowed = append(narrowed, deeper)
+			}
+		}
+
+		dirs = narrowed
+	}
+
+	return outermost(dirs)
+}
+
+// deeperOf is whichever of a and b is inside the other, and false when
+// neither is.
+func deeperOf(a, b string) (string, bool) {
+	if _, ok := fspath.WithinSame(a, b); ok {
+		return b, true
+	}
+
+	if _, ok := fspath.WithinSame(b, a); ok {
+		return a, true
+	}
+
+	return "", false
+}
+
+// outermost is dirs without any that is inside another of them, the first of
+// two that are the same directory kept.
+func outermost(dirs []string) []string {
+	var kept []string
+
+	for i, d := range dirs {
+		inside := false
+
+		for j, other := range dirs {
+			if j == i {
+				continue
+			}
+
+			if _, ok := fspath.Within(other, d); ok {
+				_, same := fspath.Within(d, other)
+				inside = !same || j < i
+			}
+
+			if inside {
+				break
+			}
+		}
+
+		if !inside {
+			kept = append(kept, d)
+		}
+	}
+
+	return kept
+}
+
+// openWithin opens path through an os.Root at whichever of dirs holds it,
+// resolved as checkPath resolves it, so that a symbolic link swapped in after
+// the check is refused rather than followed out of that directory: a link
+// inside it is followed as an open follows it, and one leading out is
+// ErrOutsideProject.
+func openWithin(dirs []string, path string) (*os.File, error) {
+	return openResolved(dirs, path, fspath.ResolveAbsolute(path))
+}
+
+// openResolved is openWithin for path already resolved, which a link swapped
+// in since may have made out of date.
+func openResolved(dirs []string, path, resolved string) (*os.File, error) {
+	i, rel, ok := fspath.WithinAny(dirs, resolved)
+	if !ok {
+		where := "no directory it may be read from"
+		if len(dirs) > 0 {
+			where = strings.Join(dirs, " and ")
+		}
+
+		return nil, fmt.Errorf("%w: %q resolves to %s, which is outside %s", ErrOutsideProject, path, resolved, where)
+	}
+
+	root, err := os.OpenRoot(dirs[i])
+	if errors.Is(err, fs.ErrPermission) {
+		return openSearchable(dirs[i], path, resolved)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	// os.OpenRoot follows a link in its own name, so a link swapped in for
+	// the directory itself would carry the root, and every read, out of it.
+	if !sameDirectory(root, dirs[i]) {
+		return nil, fmt.Errorf("%w: %s, which holds %q, now leads elsewhere", ErrOutsideProject, dirs[i], path)
+	}
+
+	file, err := root.Open(rel)
+	if errors.Is(err, fs.ErrPermission) {
+		return openSearchable(dirs[i], path, resolved)
+	}
+
+	// Named as the caller named it: os.Root names the path from its root.
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		pathErr.Op, pathErr.Path = "open", path
+	}
+
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// Resolved again: a link swapped in since leads elsewhere now.
+		if _, ok := fspath.WithinSame(dirs[i], fspath.ResolveDeepest(resolved)); !ok {
+			return nil, fmt.Errorf("%w: %q now leads outside %s: %w", ErrOutsideProject, path, dirs[i], err)
+		}
+	}
+
+	return file, err
+}
+
+// sameDirectory reports whether root is the directory dir names without
+// following a link at its end.
+func sameDirectory(root *os.Root, dir string) bool {
+	opened, err := root.Stat(".")
 	if err != nil {
 		return false
 	}
 
-	for _, root := range roots {
-		absoluteRoot, err := filepath.Abs(root)
-		if err != nil {
-			continue
-		}
+	named, err := os.Lstat(dir)
 
-		relative, err := filepath.Rel(absoluteRoot, absolute)
-		if err != nil {
-			continue
-		}
+	return err == nil && os.SameFile(opened, named)
+}
 
-		if relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return true
+// openSearchable opens resolved, inside dir, without an os.Root: an os.Root
+// walks down through each directory by reading it, so one that may be passed
+// through but not read (mode 0711, say) refuses a file a plain open reaches.
+// The open is held to dir afterwards instead: the path, resolved again, must
+// still be inside dir and name the file that was opened, so a link swapped in
+// and out again around the open is refused too.
+func openSearchable(dir, path, resolved string) (*os.File, error) {
+	file, err := os.Open(resolved)
+	if err != nil {
+		return nil, err
+	}
+
+	// Lstat, so that a link swapped back in at the end of now is not
+	// followed to the file that was opened.
+	now := fspath.ResolveDeepest(resolved)
+	if _, ok := fspath.WithinSame(dir, now); ok {
+		opened, openedErr := file.Stat()
+		named, namedErr := os.Lstat(now)
+
+		if openedErr == nil && namedErr == nil && os.SameFile(opened, named) {
+			return file, nil
 		}
 	}
 
-	return false
+	file.Close()
+
+	return nil, fmt.Errorf("%w: %q now leads outside %s", ErrOutsideProject, path, dir)
+}
+
+// readWithin is openWithin, read to the end.
+func readWithin(dirs []string, path string) ([]byte, error) {
+	file, err := openWithin(dirs, path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	return io.ReadAll(file)
+}
+
+// outsideDefault is the refusal of named, which resolves to path, as outside
+// the default boundary drawn around a document in base. Under an attachment
+// root it says so, since a root wider than the default is no reason the file
+// is refused.
+//
+// Both paths are made absolute: run from the document's own directory, base
+// is ".", which says nothing about where the boundary lies.
+func (b Boundary) outsideDefault(base, named, path string) error {
+	if abs, err := filepath.Abs(base); err == nil {
+		base = abs
+	}
+
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+
+	where := fmt.Sprintf("both %q and the directory mark is running in", base)
+	if b != "" {
+		where += fmt.Sprintf(", the default boundary, which %s %q narrows and never widens", boundarySetting, string(b))
+	}
+
+	return fmt.Errorf("%w: %q resolves to %s, which is outside %s; publish from a directory that contains it",
+		ErrOutsideProject, named, path, where)
+}
+
+// outside is the refusal of named, which resolves to path, as outside dir:
+// the document's directory, or the directory b names. The setting is named
+// as a run's caller knows it, since a relative dir such as "." says nothing
+// about which rule refused the file.
+func (b Boundary) outside(dir, named, path string) error {
+	var where string
+
+	switch b {
+	case BoundaryDocument:
+		where = fmt.Sprintf("the document's directory %q: %s is %q", dir, boundarySetting, string(b))
+	default:
+		where = fmt.Sprintf("%q, the directory %s names", dir, boundarySetting)
+	}
+
+	return fmt.Errorf("%w: %q resolves to %s, which is outside %s", ErrOutsideProject, named, path, where)
+}
+
+// boundarySetting names the Boundary of a run to the library caller and on
+// the command line.
+const boundarySetting = "Rendering.AttachmentRoot (--attachment-root)"
+
+// withinDir is within for one directory, dir and path made absolute first, as
+// Within makes them: one resolved while relative keeps the working
+// directory's own link and reads as outside the other. It returns dir as it
+// compared it too.
+func withinDir(dir, path string) (resolvedDir, resolved string, ok bool, err error) {
+	absDir, err := fspath.Absolute(dir)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	absPath, err := fspath.Absolute(path)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	resolvedDir = fspath.ResolveDeepest(absDir)
+	resolved = fspath.ResolveDeepest(absPath)
+
+	return resolvedDir, resolved, withinAny(resolved, []string{resolvedDir}), nil
+}
+
+// within reports whether resolved is inside any of roots, both resolved
+// through their symlinks, and returns resolved as it compared it.
+//
+// Each is made absolute before it is resolved, as withinDir does: a relative
+// path resolved first is made absolute against the working directory as
+// $PWD spells it, which through a link is outside the resolved roots.
+func within(roots []string, resolved string) (string, bool) {
+	path := fspath.ResolveAbsolute(resolved)
+
+	resolvedRoots := make([]string, 0, len(roots))
+	for _, root := range roots {
+		resolvedRoots = append(resolvedRoots, fspath.ResolveAbsolute(root))
+	}
+
+	return path, withinAny(path, resolvedRoots)
+}
+
+// withinAny reports whether a path is inside any of the roots. It compares the
+// paths as it is given them; resolving one side but not the other is the bug
+// fspath.ResolveDeepest exists to prevent.
+//
+// By name, and failing that by identity, as fspath.WithinAny compares.
+func withinAny(path string, roots []string) bool {
+	_, _, ok := fspath.WithinAny(roots, path)
+	return ok
+}
+
+// rootOf is the Root opener reads from: itself, or the disk, as the zero Root
+// is, for any other Opener.
+func rootOf(opener Opener) Root {
+	switch root := opener.(type) {
+	case Root:
+		return root
+	case *Root:
+		if root != nil {
+			return *root
+		}
+	}
+
+	return Root{}
+}
+
+// openAttachment opens path, an attachment of a document in base that
+// checkAttachment has allowed: for a Root on the local disk through the
+// directory of its boundary that holds it, and otherwise as opener opens it.
+func openAttachment(opener Opener, root Root, base, path string) (io.ReadCloser, error) {
+	switch opener.(type) {
+	case Root, *Root:
+		if root.fsys == nil {
+			file, err := openWithin(root.boundary.dirs(base), path)
+			if err != nil {
+				return nil, err
+			}
+
+			return file, nil
+		}
+	}
+
+	return opener.Open(path)
 }
 
 // prepareAttachement opens the file, reads its content and creates an attachement object
-func prepareAttachment(opener vfs.Opener, base, name string) (Attachment, error) {
+func prepareAttachment(opener Opener, base, name string) (Attachment, error) {
 	attachmentPath := filepath.Join(base, name)
 
-	if err := checkAttachmentPath(base, name); err != nil {
+	root := rootOf(opener)
+
+	if err := root.checkAttachment(base, name); err != nil {
 		return Attachment{}, err
 	}
 
-	file, err := opener.Open(attachmentPath)
+	file, err := openAttachment(opener, root, base, attachmentPath)
 	if err != nil {
 		return Attachment{}, fmt.Errorf("unable to open file %q: %w", attachmentPath, err)
 	}
@@ -586,11 +716,12 @@ func prepareAttachment(opener vfs.Opener, base, name string) (Attachment, error)
 		return Attachment{}, fmt.Errorf("unable to read file %q: %w", attachmentPath, err)
 	}
 
+	cleaned := cleanReference(name)
 	attachment := Attachment{
-		Name:      name,
-		Filename:  FlattenFilename(name),
+		Name:      cleaned,
+		Filename:  UploadName(name),
 		FileBytes: fileBytes,
-		Replace:   name,
+		Replace:   cleaned,
 	}
 
 	// Try to detect image dimensions if it's an image attachment
@@ -614,15 +745,12 @@ type Resolver struct {
 
 // NewResolver builds a resolver for the given attachments.
 //
-// Both spellings a document may use are accepted: the plain path, and the
-// legacy "attachment://" form. They map to the same upload, and the legacy one
-// is listed first so that Unused reports the pair once rather than twice.
+// Every way of writing a path maps to the same upload -- "./f.txt" is "f.txt"
+// -- so names are looked up cleaned.
 func NewResolver(attachments []Attachment) *Resolver {
-	links := make(map[string]string, len(attachments)*2)
+	links := make(map[string]string, len(attachments))
 	for _, attachment := range attachments {
-		link := parseAttachmentLink(attachment.Link)
-		links[attachment.Replace] = link
-		links["attachment://"+attachment.Replace] = link
+		links[cleanReference(attachment.Replace)] = parseAttachmentLink(attachment.Link)
 	}
 
 	return &Resolver{links: links, used: map[string]bool{}}
@@ -631,11 +759,18 @@ func NewResolver(attachments []Attachment) *Resolver {
 // Resolve reports the URL for a link or image destination, or "" to leave it
 // as the document wrote it.
 func (r *Resolver) Resolve(target string) string {
+	return r.ResolveContext(context.Background(), target)
+}
+
+// ResolveContext is Resolve logging to the zerolog logger ctx carries; Resolve
+// logs to the global one.
+func (r *Resolver) ResolveContext(ctx context.Context, target string) string {
 	if r == nil {
 		return ""
 	}
 
-	link, ok := r.links[target]
+	name := cleanReference(target)
+	link, ok := r.links[name]
 	if !ok {
 		// A destination is a URL, so a file declared as a#b.png is linked as
 		// a%23b.png. The spelling as written wins, which keeps a file really
@@ -644,14 +779,14 @@ func (r *Resolver) Resolve(target string) string {
 		if !escaped {
 			return ""
 		}
-		if link, ok = r.links[decoded]; !ok {
+		name = cleanReference(decoded)
+		if link, ok = r.links[name]; !ok {
 			return ""
 		}
-		target = decoded
 	}
 
-	r.used[strings.TrimPrefix(target, "attachment://")] = true
-	log.Debug().Msgf("replacing link: %q -> %q", target, link)
+	r.used[name] = true
+	logctx.From(ctx).Debug().Msgf("replacing link: %q -> %q", name, link)
 
 	return link
 }
@@ -675,13 +810,17 @@ func (r *Resolver) Unused(attachments []Attachment) []string {
 			continue
 		}
 
-		if !r.used[attachment.Replace] {
+		if !r.used[cleanReference(attachment.Replace)] {
 			unused = append(unused, attachment.Replace)
 		}
 	}
 
 	return unused
 }
+
+// AttachmentChecksumPrefix leads the comment in which mark keeps an uploaded
+// attachment's checksum, so a later run can tell whether the file changed.
+const AttachmentChecksumPrefix = `mark:checksum: `
 
 func GetChecksum(reader io.Reader) (string, error) {
 	hash := sha256.New()

@@ -1,6 +1,7 @@
 package confluence_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -9,8 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/kovetskiy/mark/v16/confluence"
-	"github.com/kovetskiy/mark/v16/confluence/confluencetest"
+	"github.com/kovetskiy/mark/v17/confluence"
+	"github.com/kovetskiy/mark/v17/confluence/confluencetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +48,7 @@ func flakyFront(
 	}))
 	t.Cleanup(front.Close)
 
-	return confluence.NewAPI(front.URL, "user", "token", false), failing
+	return confluence.NewAPI(front.URL, confluence.Options{Username: "user", Password: "token"}), failing
 }
 
 // TestGetUserByNameDoesNotCacheTransientFailures: the user lookup is memoised
@@ -68,16 +69,40 @@ func TestGetUserByNameDoesNotCacheTransientFailures(t *testing.T) {
 				return strings.HasPrefix(r.URL.Path, "/rest/api/search")
 			})
 
-			_, err := api.GetUserByName("Jane Doe")
+			_, err := api.GetUserByName(context.Background(), "Jane Doe")
 			require.Error(t, err, "the outage is reported")
 
 			failing.Store(false)
 
-			user, err := api.GetUserByName("Jane Doe")
+			user, err := api.GetUserByName(context.Background(), "Jane Doe")
 			require.NoError(t, err, "the next mention must not inherit the failure")
 			assert.Equal(t, "acct-1", user.AccountID)
 		})
 	}
+}
+
+// TestGetUserByNameDoesNotCacheMissingSearchEndpoint: a 404 from the user
+// search is the endpoint missing, not the user. It used to be cached as a
+// miss, so every later mention of that name failed without asking again, with
+// an error that read as though the user did not exist.
+func TestGetUserByNameDoesNotCacheMissingSearchEndpoint(t *testing.T) {
+	server := confluencetest.New(t)
+	server.AddUser(confluencetest.User{AccountID: "acct-1", FullName: "Jane Doe"})
+
+	api, failing := flakyFront(t, server, http.StatusNotFound, func(r *http.Request) bool {
+		return strings.HasPrefix(r.URL.Path, "/rest/api/search")
+	})
+
+	_, err := api.GetUserByName(context.Background(), "Jane Doe")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "search endpoint is not served")
+	assert.NotContains(t, err.Error(), "is not found")
+
+	failing.Store(false)
+
+	user, err := api.GetUserByName(context.Background(), "Jane Doe")
+	require.NoError(t, err, "a missing endpoint must not be remembered as a missing user")
+	assert.Equal(t, "acct-1", user.AccountID)
 }
 
 // TestGetSpaceIDNotFoundIsCached: a v2 listing that answers with no such space
@@ -88,7 +113,7 @@ func TestGetSpaceIDNotFoundIsCached(t *testing.T) {
 	server.SetFail(scopedTokenV1Gone(http.StatusNotFound))
 
 	for range 5 {
-		_, err := api.GetSpaceID("NOPE")
+		_, err := api.GetSpaceID(context.Background(), "NOPE")
 		require.Error(t, err)
 		assert.ErrorIs(t, err, confluence.ErrNotFound)
 	}
@@ -115,7 +140,7 @@ func TestGetSpaceIDReportsV1ReasonOnServer(t *testing.T) {
 	server.AddSpace("DOCS")
 	server.SetFail(serverWithoutV2(http.StatusUnauthorized))
 
-	_, err := api.GetSpaceID("DOCS")
+	_, err := api.GetSpaceID(context.Background(), "DOCS")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
 	assert.NotErrorIs(t, err, confluence.ErrNotFound,
@@ -139,13 +164,13 @@ func TestGetSpaceIDServerOutageIsNotCached(t *testing.T) {
 		return strings.HasPrefix(r.URL.Path, "/rest/api/space/")
 	})
 
-	_, err := api.GetSpaceID("DOCS")
+	_, err := api.GetSpaceID(context.Background(), "DOCS")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "503")
 
 	failing.Store(false)
 
-	id, err := api.GetSpaceID("DOCS")
+	id, err := api.GetSpaceID(context.Background(), "DOCS")
 	require.NoError(t, err, "the next file must not inherit the outage")
 	assert.Equal(t, space.ID, id)
 }

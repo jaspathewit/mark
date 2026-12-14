@@ -2,15 +2,18 @@ package includes
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"fmt"
-	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"text/template"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/metadata"
-	"github.com/rs/zerolog/log"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/internal/logctx"
+	"github.com/kovetskiy/mark/v17/internal/mdsource"
+	"github.com/kovetskiy/mark/v17/report"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -127,26 +130,85 @@ func ParseIncludeDirective(raw []byte) (*IncludeDirective, error) {
 	return dir, nil
 }
 
+// place is a file or directory an include is read from, by the document's
+// Root, which also reads --include-path (attachment.Root.WithIncludePath): on
+// the local disk, where name is an OS path, or in a document's fs.FS, where it
+// is the path inside it. --include-path is always on disk, so one document's
+// includes may come from both.
+type place struct {
+	root attachment.Root
+	name string
+}
+
+// inFS reports whether p is read from the document's fs.FS rather than disk.
+func (p place) inFS() bool { return !p.root.OnDisk(p.name) }
+
+// join is the place rel names from p. Joined as paths on disk are: the Root
+// reads such a name as the path inside its fs.FS.
+func (p place) join(rel string) place {
+	return place{root: p.root, name: filepath.Join(p.name, rel)}
+}
+
+func (p place) dir() place {
+	return place{root: p.root, name: filepath.Dir(p.name)}
+}
+
+// key makes p the name of exactly one file: absolute on disk, and the clean
+// slash-separated path inside an fs.FS.
+func (p place) key() place {
+	if p.inFS() {
+		return place{root: p.root, name: path.Clean(filepath.ToSlash(p.name))}
+	}
+
+	return place{root: p.root, name: absolute(p.name)}
+}
+
+// cacheKey is what p is known by among the templates and the include stack.
+// One in an fs.FS is marked, so that it cannot be taken for a path on disk.
+func (p place) cacheKey() string {
+	if p.inFS() {
+		return "fs:" + p.name
+	}
+
+	return p.name
+}
+
+// exists reports whether p names a file. One on disk is looked for without
+// the include path's containment check, so that a name resolving out of it
+// is chosen and then refused by allowedTemplatePath, which says so.
+func (p place) exists() bool {
+	root := p.root
+	if !p.inFS() {
+		root = attachment.Root{}
+	}
+
+	_, err := root.Stat(p.name)
+
+	return err == nil
+}
+
+func (p place) String() string { return p.name }
+
 // resolveTemplatePath names the file a directive refers to.
 //
 // The document's own directory first, then --include-path, which is the order
 // the read used to try them in. A name that matches nothing resolves against
 // the document's directory anyway, so the failure to read it names the place
 // the author would look first.
-func resolveTemplatePath(base, includePath, path string) string {
-	candidate := filepath.Join(base, path)
-	if _, err := os.Stat(candidate); err == nil {
-		return absolute(candidate)
+func resolveTemplatePath(base place, path string) place {
+	candidate := base.join(path)
+	if candidate.exists() {
+		return candidate.key()
 	}
 
-	if includePath != "" {
-		fallback := filepath.Join(includePath, path)
-		if _, err := os.Stat(fallback); err == nil {
-			return absolute(fallback)
+	if name, ok := base.root.IncludeName(path); ok {
+		fallback := place{root: base.root, name: name}
+		if fallback.exists() {
+			return fallback.key()
 		}
 	}
 
-	return absolute(candidate)
+	return candidate.key()
 }
 
 // resolveNestedTemplatePath names the file a directive inside an included
@@ -159,17 +221,17 @@ func resolveTemplatePath(base, includePath, path string) string {
 // should have to rewrite, so that is still tried when nothing is beside the
 // fragment. A name that matches nothing resolves beside the fragment, so the
 // failure to read it names the place the author would look first.
-func resolveNestedTemplatePath(base, from, includePath, path string) string {
-	candidate := absolute(filepath.Join(from, path))
-	rootRelative := resolveTemplatePath(base, includePath, path)
+func resolveNestedTemplatePath(ctx context.Context, base, from place, path string, warnings *report.Warnings) place {
+	candidate := from.join(path).key()
+	rootRelative := resolveTemplatePath(base, path)
 
-	_, rootErr := os.Stat(rootRelative)
+	rootFound := rootRelative.exists()
 
-	if _, err := os.Stat(candidate); err == nil {
+	if candidate.exists() {
 		// Only worth saying when the old rule would have picked a different
 		// file: that is the one case where what a page publishes has changed.
-		if rootErr == nil && rootRelative != candidate {
-			log.Warn().Msgf(
+		if rootFound && rootRelative.cacheKey() != candidate.cacheKey() {
+			warnings.Add(report.WarningInclude,
 				"include %q resolves beside the fragment that names it, to %s rather than %s; "+
 					"write the path from the fragment's directory to include the other one",
 				path, candidate, rootRelative,
@@ -179,8 +241,8 @@ func resolveNestedTemplatePath(base, from, includePath, path string) string {
 		return candidate
 	}
 
-	if rootErr == nil {
-		log.Debug().Msgf(
+	if rootFound {
+		logctx.From(ctx).Debug().Msgf(
 			"include %q is not beside the fragment in %s, using %s found relative to the document",
 			path, from, rootRelative,
 		)
@@ -197,29 +259,76 @@ func resolveNestedTemplatePath(base, from, includePath, path string) string {
 // run at the root of a repository is the repository -- and --include-path
 // besides. That directory is a permitted root because the operator chose it and
 // the document did not: it is the one place a document is invited to reach that
-// is not its own.
-func allowedTemplatePath(base, includePath, resolved string) error {
-	err := attachment.CheckReadable(base, resolved)
-	if err == nil {
-		return nil
+// is not its own. A document read from an fs.FS may include what is inside it,
+// and from disk only what --include-path allows.
+//
+// For a document on disk it returns the directory the file was allowed from,
+// for the read to hold it to the same boundary; for one in an fs.FS, whose
+// Root holds every read itself, it returns "".
+func allowedTemplatePath(base place, includePath string, resolved place) (string, error) {
+	if resolved.inFS() {
+		if err := resolved.root.CheckReadable(".", resolved.name); err != nil {
+			return "", fmt.Errorf("%w, so it is not this document's to include", err)
+		}
+
+		return "", nil
 	}
 
-	if includePath != "" && attachment.CheckReadable(includePath, resolved) == nil {
-		return nil
+	// The working directory is no root of a document in an fs.FS: on disk it
+	// may read --include-path and nothing else, which its Root holds it to.
+	if base.inFS() {
+		if resolved.root.CheckReadable(".", resolved.name) == nil {
+			return "", nil
+		}
+
+		return "", fmt.Errorf(
+			"%w: %s is on disk outside --include-path %q, so it is not this document's to include",
+			attachment.ErrOutsideProject, resolved, includePath,
+		)
+	}
+
+	// "" is the working directory, and to readTemplate an fs.FS.
+	if attachment.CheckReadable(base.name, resolved.name) == nil {
+		return cmp.Or(base.name, "."), nil
+	}
+
+	if includePath != "" && attachment.CheckReadable(includePath, resolved.name) == nil {
+		return includePath, nil
 	}
 
 	// Reported in the words of what was asked for. The check is the one
 	// attachments use and says so in its own message, which names an attachment
 	// nobody wrote: what this document wrote was an include.
-	where := fmt.Sprintf("%q", base)
+	where := fmt.Sprintf("%q", base.name)
 	if includePath != "" {
-		where = fmt.Sprintf("%q, %q", base, includePath)
+		where = fmt.Sprintf("%q, %q", base.name, includePath)
 	}
 
-	return fmt.Errorf(
+	return "", fmt.Errorf(
 		"%w: %s is outside %s and the directory mark is running in, so it is not this document's to include",
 		attachment.ErrOutsideProject, resolved, where,
 	)
+}
+
+// readTemplate reads the file resolved names, which allowedTemplatePath
+// allowed from the directory from: on disk held to the boundary drawn around
+// from, so that a symbolic link swapped in after the check is refused rather
+// than followed out of it, and in an fs.FS as its Root reads it.
+func readTemplate(resolved place, from string) ([]byte, error) {
+	if from == "" {
+		return resolved.root.ReadFile(resolved.name)
+	}
+
+	return attachment.Root{}.ReadReference(from, resolved.name)
+}
+
+// includeFrom is where a document in base reads its includes from: root,
+// with includePath, and without the Boundary root may hold the files the
+// document publishes to. An include is a template expanded into the document
+// rather than a file published with it, and --include-path exists to reach
+// outside the document's directory.
+func includeFrom(root attachment.Root, base, includePath string) place {
+	return place{root: root.WithBoundary("").WithIncludePath(includePath), name: base}
 }
 
 // absolute makes a path the key of exactly one file, whatever directory the
@@ -242,15 +351,31 @@ func LoadTemplate(
 	right string,
 	templates *template.Template,
 ) (*template.Template, error) {
+	return LoadTemplateIn(attachment.Root{}, base, includePath, path, left, right, templates)
+}
+
+// LoadTemplateIn is LoadTemplate for a document whose directory, base, is in
+// root: a fragment beside it is read from there, and one under includePath
+// from disk.
+func LoadTemplateIn(
+	root attachment.Root,
+	base string,
+	includePath string,
+	path string,
+	left string,
+	right string,
+	templates *template.Template,
+) (*template.Template, error) {
 	// Which file this is, decided before the cache is consulted rather than
 	// after. One template set is shared by every document in a run, so keying
 	// on the name a directive wrote made "partial.md" beside one document the
 	// same entry as "partial.md" beside another: the first one read was then
 	// served to every document that asked for that name, publishing one page's
 	// fragment onto another's, silently and with no error anywhere.
-	resolved := resolveTemplatePath(base, includePath, path)
+	from := includeFrom(root, base, includePath)
+	resolved := resolveTemplatePath(from, path)
 
-	loaded, _, err := loadTemplate(base, includePath, resolved, path, left, right, templates)
+	loaded, _, err := loadTemplate(from, includePath, resolved, path, left, right, templates)
 
 	return loaded, err
 }
@@ -258,9 +383,9 @@ func LoadTemplate(
 // loadTemplate loads what a directive named, already resolved to a file, and
 // reports whether it was that file rather than a stdlib template of the name.
 func loadTemplate(
-	base string,
+	base place,
 	includePath string,
-	resolved string,
+	resolved place,
 	path string,
 	left string,
 	right string,
@@ -279,9 +404,9 @@ func loadTemplate(
 	// The delimiters are part of what makes the parse, so they belong in the
 	// key too. Without them a file included twice with different Delims: reused
 	// the first parse and silently discarded the second set.
-	cacheName := resolved
+	cacheName := resolved.cacheKey()
 	if left != "" || right != "" {
-		cacheName = resolved + "\x00" + left + "\x00" + right
+		cacheName = cacheName + "\x00" + left + "\x00" + right
 	}
 
 	if template := templates.Lookup(cacheName); template != nil {
@@ -292,11 +417,12 @@ func loadTemplate(
 	// A directive names a file and the file becomes page content, so
 	// "../../../../etc/hostname" publishes it -- while the same path written as
 	// an image is refused, which is the asymmetry rather than the decision.
-	if err := allowedTemplatePath(base, includePath, resolved); err != nil {
+	from, err := allowedTemplatePath(base, includePath, resolved)
+	if err != nil {
 		return nil, false, err
 	}
 
-	body, err := os.ReadFile(resolved)
+	body, err := readTemplate(resolved, from)
 	if err != nil {
 		return nil, false, fmt.Errorf("unable to read template file %q: %w", path, err)
 	}
@@ -313,10 +439,12 @@ func loadTemplate(
 	// the pieces are assembled the markers have already been through template
 	// expansion -- and because the whole point of the feature is that the file
 	// reads well on its own, which is as true of a fragment as of a page.
-	body, err = metadata.StripIgnoredBlocks(body)
+	body, err = mdsource.StripIgnoredBlocks(body)
 	if err != nil {
 		return nil, false, fmt.Errorf("unable to process template file %q: %w", path, err)
 	}
+
+	body = protectMacroDirectives(body, left, right)
 
 	templates, err = templates.New(cacheName).Delims(left, right).Parse(string(body))
 	if err != nil {
@@ -324,6 +452,69 @@ func loadTemplate(
 	}
 
 	return templates, true, nil
+}
+
+// protectMacroDirectives keeps a file's template pass out of the <!-- Macro: -->
+// directives it holds.
+//
+// A fragment is a template, and it is executed with the include's own data
+// before the document is read for macros. A macro body is a template too, but
+// one for macro.ExtractMacros to run later with the macro's own arguments, so
+// "{{ .Name }}" in it was answered here, by data the include never had, and
+// published as <no value>. Each opening delimiter inside a directive becomes an
+// action that prints it, which leaves the directive as written.
+//
+// The directive's extent is found by MacroDirectiveEnd, as macro.ExtractMacros
+// finds it. A directive shown inside code is only an
+// example, which ExtractMacros leaves alone, so it is expanded as before.
+func protectMacroDirectives(body []byte, left, right string) []byte {
+	if left == "\x00" {
+		// "Delims: none": nothing is an action.
+		return body
+	}
+	if left == "" {
+		left = "{{"
+	}
+	if right == "" {
+		right = "}}"
+	}
+
+	s := string(body)
+	if !strings.Contains(s, left) {
+		return body
+	}
+
+	code := mdsource.CodeRegions(body)
+
+	var out strings.Builder
+	last, from := 0, 0
+
+	for {
+		start := NextMacroDirective(s, from)
+		if start == -1 {
+			break
+		}
+
+		end := start + MacroDirectiveEnd(s[start:])
+		from = end
+
+		if mdsource.InCode(code, start) {
+			continue
+		}
+
+		out.WriteString(s[last:start])
+		out.WriteString(escapeDelims(s[start:end], left, right))
+		last = end
+	}
+
+	out.WriteString(s[last:])
+
+	return []byte(out.String())
+}
+
+// escapeDelims turns each occurrence of left in s into an action printing it.
+func escapeDelims(s, left, right string) string {
+	return strings.ReplaceAll(s, left, left+`"`+left+`"`+right)
 }
 
 // maxDirectivesPerLevel bounds how many directives a single level of a document
@@ -351,15 +542,60 @@ func ProcessIncludesWithStack(
 	templates *template.Template,
 	stack []string,
 ) (*template.Template, []byte, bool, error) {
+	return ProcessIncludesWithWarnings(base, includePath, contents, templates, stack, nil)
+}
+
+// ProcessIncludesWithWarnings is ProcessIncludesWithStack, adding to warnings
+// what is worth saying about the directives it expands; nil only logs it.
+func ProcessIncludesWithWarnings(
+	base string,
+	includePath string,
+	contents []byte,
+	templates *template.Template,
+	stack []string,
+	warnings *report.Warnings,
+) (*template.Template, []byte, bool, error) {
+	return ProcessIncludesIn(attachment.Root{}, base, includePath, contents, templates, stack, warnings)
+}
+
+// ProcessIncludesIn is ProcessIncludesWithWarnings for a document whose
+// directory, base, is in root: what it includes is read from there, held to
+// root's own limits, or from includePath on disk.
+func ProcessIncludesIn(
+	root attachment.Root,
+	base string,
+	includePath string,
+	contents []byte,
+	templates *template.Template,
+	stack []string,
+	warnings *report.Warnings,
+) (*template.Template, []byte, bool, error) {
+	return ProcessIncludesInContext(context.Background(), root, base, includePath, contents, templates, stack, warnings)
+}
+
+// ProcessIncludesInContext is ProcessIncludesIn logging to the zerolog logger
+// ctx carries; ProcessIncludesIn logs to the global one.
+func ProcessIncludesInContext(
+	ctx context.Context,
+	root attachment.Root,
+	base string,
+	includePath string,
+	contents []byte,
+	templates *template.Template,
+	stack []string,
+	warnings *report.Warnings,
+) (*template.Template, []byte, bool, error) {
+	from := includeFrom(root, base, includePath)
+
 	frames := make([]includeFrame, 0, len(stack))
 	for _, name := range stack {
 		frames = append(frames, includeFrame{
 			name: name,
-			file: resolveTemplatePath(base, includePath, name),
+			file: resolveTemplatePath(from, name).cacheKey(),
 		})
 	}
 
-	return processIncludes(base, base, includePath, contents, templates, frames)
+	return processIncludes(ctx, from, from, includePath, contents, templates, frames, warnings)
 }
 
 // includeFrame is one include being expanded: the name the directive wrote,
@@ -376,12 +612,14 @@ type includeFrame struct {
 // check is held to however deep the nesting, so a fragment cannot widen what a
 // document may read by including something from further out.
 func processIncludes(
-	base string,
-	from string,
+	ctx context.Context,
+	base place,
+	from place,
 	includePath string,
 	contents []byte,
 	templates *template.Template,
 	stack []includeFrame,
+	warnings *report.Warnings,
 ) (*template.Template, []byte, bool, error) {
 	names := func() string {
 		parts := make([]string, 0, len(stack))
@@ -406,6 +644,7 @@ func processIncludes(
 	// "a.md" holding an include of "b.md" next to an include of itself grew the
 	// document without bound instead of being reported as circular.
 	modified := false
+	fromFragment := from.cacheKey() != base.cacheKey()
 	for expansions := 0; ; expansions++ {
 		if expansions >= maxDirectivesPerLevel {
 			return templates, contents, false, fmt.Errorf(
@@ -420,9 +659,9 @@ func processIncludes(
 		// A directive inside a code block is a code sample: a page documenting how
 		// to write an Include had the file pulled in where its own example should
 		// have been.
-		code := metadata.CodeRegions(contents)
+		code := mdsource.CodeRegions(contents)
 		startIdx, endIdx := findIncludeDirective(s, func(offset int) bool {
-			return metadata.InCode(code, offset)
+			return mdsource.InCode(code, offset)
 		})
 		if startIdx == -1 {
 			return templates, contents, modified, nil
@@ -440,19 +679,20 @@ func processIncludes(
 		// A directive in the document names a file from the document's
 		// directory; one inside an included fragment names it from the
 		// fragment's, with the document's still tried after it.
-		resolved := resolveTemplatePath(base, includePath, dir.Template)
-		if from != base {
-			resolved = resolveNestedTemplatePath(base, from, includePath, dir.Template)
+		resolved := resolveTemplatePath(base, dir.Template)
+		if fromFragment {
+			resolved = resolveNestedTemplatePath(ctx, base, from, dir.Template, warnings)
 		}
+		resolvedKey := resolved.cacheKey()
 
 		// Detect circular include loops
 		for _, frame := range stack {
-			if frame.file == resolved {
+			if frame.file == resolvedKey {
 				return templates, contents, false, fmt.Errorf("circular include detected: %s -> %s", names(), dir.Template)
 			}
 		}
 
-		log.Trace().Interface("vardump", dir.Data).Msgf("including template %q", dir.Template)
+		logctx.From(ctx).Trace().Interface("vardump", dir.Data).Msgf("including template %q", dir.Template)
 
 		// loadTemplate returns the specific template it loaded, whose name encodes the
 		// delimiters. Execute it directly rather than looking it up by path again,
@@ -468,7 +708,7 @@ func processIncludes(
 		// stdlib template lives nowhere, so its output is read from here.
 		nested := from
 		if isFile {
-			nested = filepath.Dir(resolved)
+			nested = resolved.dir()
 		}
 
 		var buffer bytes.Buffer
@@ -486,9 +726,9 @@ func processIncludes(
 		// would otherwise share -- and overwrite -- the same backing array.
 		newStack := make([]includeFrame, 0, len(stack)+1)
 		newStack = append(newStack, stack...)
-		newStack = append(newStack, includeFrame{name: dir.Template, file: resolved})
+		newStack = append(newStack, includeFrame{name: dir.Template, file: resolvedKey})
 
-		subTemplates, subBytes, _, subErr := processIncludes(base, nested, includePath, expanded, templates, newStack)
+		subTemplates, subBytes, _, subErr := processIncludes(ctx, base, nested, includePath, expanded, templates, newStack, warnings)
 		if subErr != nil {
 			return templates, contents, false, subErr
 		}
@@ -513,14 +753,14 @@ func processIncludes(
 // rather than from wherever it is pulled into.
 func DirectiveTargets(contents []byte) []string {
 	s := string(contents)
-	code := metadata.CodeRegions(contents)
+	code := mdsource.CodeRegions(contents)
 
 	var targets []string
 	searchFrom := 0
 
 	for searchFrom < len(s) {
 		start, end := findIncludeDirective(s[searchFrom:], func(offset int) bool {
-			return metadata.InCode(code, searchFrom+offset)
+			return mdsource.InCode(code, searchFrom+offset)
 		})
 		if start == -1 {
 			break

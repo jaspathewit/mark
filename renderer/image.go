@@ -1,25 +1,22 @@
 package renderer
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
-	stdhtml "html"
 	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
 
-	"github.com/kovetskiy/mark/v16/attachment"
-	"github.com/kovetskiy/mark/v16/stdlib"
-	ctransformer "github.com/kovetskiy/mark/v16/transformer"
-	"github.com/kovetskiy/mark/v16/vfs"
+	"github.com/kovetskiy/mark/v17/attachment"
+	"github.com/kovetskiy/mark/v17/stdlib"
+	ctransformer "github.com/kovetskiy/mark/v17/transformer"
 
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/renderer"
-	"github.com/yuin/goldmark/renderer/html"
-	"github.com/yuin/goldmark/util"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/renderer"
+	"github.com/yuin/goldmark/v2/renderer/html"
+	"github.com/yuin/goldmark/v2/util"
 )
 
 // calculateAlign determines the appropriate ac:align value
@@ -81,6 +78,59 @@ func calculateDisplayWidth(originalWidth string, layout string) string {
 	return originalWidth
 }
 
+// capWidth returns width, or limit when width is a pixel count above it. A
+// limit of 0 or less, or a width that is not a pixel count, leaves width as it
+// is.
+func capWidth(width string, limit int) string {
+	if limit <= 0 {
+		return width
+	}
+	if w, err := strconv.Atoi(width); err == nil && w > limit {
+		return strconv.Itoa(limit)
+	}
+	return width
+}
+
+// cappedWidth is the width an image of originalWidth is displayed at before
+// its layout is worked out: explicitWidth resolved against originalWidth, and
+// capped at ImageMaxWidth unless the author gave the image a size in pixels,
+// as a width or as a height that the cap would no longer match.
+func (r *ConfluenceImageRenderer) cappedWidth(explicitWidth, explicitHeight, originalWidth string) string {
+	width := resolveWidth(explicitWidth, originalWidth)
+	if explicitHeight != "" || explicitWidth != "" && !strings.HasSuffix(explicitWidth, "%") {
+		return width
+	}
+
+	return capWidth(width, r.ImageMaxWidth)
+}
+
+// declaredWidth is the width an image whose destination is a URL is displayed
+// at: explicitWidth, unless the URL is that of an attachment the document
+// declared, and ImageMaxWidth caps the file's own width.
+func (r *ConfluenceImageRenderer) declaredWidth(n *ast.Image, explicitWidth, explicitHeight string, source []byte) string {
+	local, ok := ctransformer.AttributeText(n, ctransformer.AttachmentSourceAttribute, source)
+	if !ok || r.ImageMaxWidth <= 0 {
+		return explicitWidth
+	}
+
+	attached, err := attachment.ResolveLocalAttachment(r.Root, filepath.Dir(r.Path), local)
+	if err != nil {
+		return explicitWidth
+	}
+
+	originalWidth, _ := sizeToCap(attached, r.ImageMaxWidth)
+	if originalWidth == "" {
+		return explicitWidth
+	}
+
+	capped := r.cappedWidth(explicitWidth, explicitHeight, originalWidth)
+	if capped == resolveWidth(explicitWidth, originalWidth) {
+		return explicitWidth
+	}
+
+	return capped
+}
+
 // resolveWidth calculates the effective pixel width if explicitWidth is a percentage (e.g. "50%")
 // and originalWidth is known. Otherwise returns explicitWidth or originalWidth.
 func resolveWidth(explicitWidth string, originalWidth string) string {
@@ -99,35 +149,43 @@ func resolveWidth(explicitWidth string, originalWidth string) string {
 }
 
 type ConfluenceImageRenderer struct {
-	html.Config
+	htmlOptions
+
 	Stdlib      *stdlib.Lib
 	Path        string
 	Attachments attachment.Attacher
 	ImageAlign  string
+	// ImageMaxWidth caps the width, in pixels, an attached image without a
+	// width attribute of its own is displayed at; 0 is no limit.
+	ImageMaxWidth int
+
+	// Root is where a local image is read from; the zero Root is the disk.
+	Root attachment.Root
 }
 
 // NewConfluenceImageRenderer creates a new instance of the ConfluenceImageRenderer
-func NewConfluenceImageRenderer(stdlib *stdlib.Lib, attachments attachment.Attacher, path string, imageAlign string, opts ...html.Option) renderer.NodeRenderer {
+func NewConfluenceImageRenderer(stdlib *stdlib.Lib, attachments attachment.Attacher, path string, imageAlign string, opts ...html.Option) html.Extension {
 	r := &ConfluenceImageRenderer{
-		Config:      html.NewConfig(),
 		Stdlib:      stdlib,
 		Path:        path,
 		Attachments: attachments,
 		ImageAlign:  imageAlign,
 	}
-	for _, opt := range opts {
-		opt.SetHTMLOption(&r.Config)
-	}
+	r.htmlOptions = newHTMLOptions(opts)
 	return r
 }
 
-// RegisterFuncs implements NodeRenderer.RegisterFuncs .
-func (r *ConfluenceImageRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
-	reg.Register(ast.KindImage, r.renderImage)
+// RendererOptions implements html.Extension.
+func (r *ConfluenceImageRenderer) RendererOptions(cfg *html.Config) []html.Option {
+	r.configure(cfg)
+
+	return []html.Option{html.WithNodeRenderers(map[ast.NodeKind]html.NodeRenderer{
+		ast.KindImage: nodeRenderer(r.renderImage),
+	})}
 }
 
 // renderImage renders an inline image
-func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []byte, node ast.Node, entering bool, rc renderer.Context) (ast.WalkStatus, error) {
 	if !entering {
 		return ast.WalkContinue, nil
 	}
@@ -135,28 +193,15 @@ func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []by
 
 	// Read as CommonMark defines it before anything looks at it, which is
 	// also what goldmark's own renderer checks for a dangerous scheme.
-	destination := ctransformer.ImageDestination(n)
+	destination := n.Destination.Value(source)
 
-	if !r.Unsafe && html.IsDangerousURL([]byte(destination)) {
+	if !r.Unsafe && html.IsDangerousURL(destination) {
 		return ast.WalkContinue, nil
 	}
 
-	var explicitWidth, explicitHeight, explicitAlign string
-	if attr, ok := n.Attribute([]byte("width")); ok {
-		if b, ok := attr.([]byte); ok {
-			explicitWidth = string(b)
-		}
-	}
-	if attr, ok := n.Attribute([]byte("height")); ok {
-		if b, ok := attr.([]byte); ok {
-			explicitHeight = string(b)
-		}
-	}
-	if attr, ok := n.Attribute([]byte("align")); ok {
-		if b, ok := attr.([]byte); ok {
-			explicitAlign = string(b)
-		}
-	}
+	explicitWidth, _ := ctransformer.AttributeText(n, "width", source)
+	explicitHeight, _ := ctransformer.AttributeText(n, "height", source)
+	explicitAlign, _ := ctransformer.AttributeText(n, "align", source)
 
 	align := r.ImageAlign
 	if explicitAlign != "" {
@@ -178,9 +223,10 @@ func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []by
 
 	// We were unable to resolve it locally, treat as URL
 	if err != nil {
-		effectiveAlign := calculateAlign(align, explicitWidth)
-		effectiveLayout := calculateLayout(effectiveAlign, explicitWidth)
-		displayWidth := calculateDisplayWidth(explicitWidth, effectiveLayout)
+		width := r.declaredWidth(n, explicitWidth, explicitHeight, source)
+		effectiveAlign := calculateAlign(align, width)
+		effectiveLayout := calculateLayout(effectiveAlign, width)
+		displayWidth := calculateDisplayWidth(width, effectiveLayout)
 
 		err = r.Stdlib.Templates.ExecuteTemplate(
 			writer,
@@ -203,7 +249,7 @@ func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []by
 				"",
 				displayWidth,
 				explicitHeight,
-				r.imageTitle(n),
+				n.Title.Value(source),
 				r.imageAlt(n, source),
 				"",
 				destination,
@@ -212,7 +258,8 @@ func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []by
 	} else {
 		r.Attachments.Attach(attached)
 
-		effectiveWidth := resolveWidth(explicitWidth, attached.Width)
+		originalWidth, originalHeight := sizeToCap(attached, r.ImageMaxWidth)
+		effectiveWidth := r.cappedWidth(explicitWidth, explicitHeight, originalWidth)
 		effectiveAlign := calculateAlign(align, effectiveWidth)
 		effectiveLayout := calculateLayout(effectiveAlign, effectiveWidth)
 		displayWidth := calculateDisplayWidth(effectiveWidth, effectiveLayout)
@@ -234,11 +281,11 @@ func (r *ConfluenceImageRenderer) renderImage(writer util.BufWriter, source []by
 			}{
 				effectiveAlign,
 				effectiveLayout,
-				attached.Width,
-				attached.Height,
+				originalWidth,
+				originalHeight,
 				displayWidth,
 				explicitHeight,
-				r.imageTitle(n),
+				n.Title.Value(source),
 				r.imageAlt(n, source),
 				attached.Filename,
 				"",
@@ -269,7 +316,7 @@ func (r *ConfluenceImageRenderer) resolveLocalImage(destination string) (attachm
 	for _, path := range ctransformer.LocalImagePaths(destination) {
 		var attached attachment.Attachment
 
-		attached, err = attachment.ResolveLocalAttachment(vfs.LocalOS, filepath.Dir(r.Path), path)
+		attached, err = attachment.ResolveLocalAttachment(r.Root, filepath.Dir(r.Path), path)
 		if err == nil || errors.Is(err, attachment.ErrOutsideProject) {
 			return attached, err
 		}
@@ -278,19 +325,11 @@ func (r *ConfluenceImageRenderer) resolveLocalImage(destination string) (attachm
 	return attachment.Attachment{}, err
 }
 
-// imageTitle is the title as its text, ready to be escaped once by the
-// template. Written as Markdown it still carries its backslash escapes and
-// entity references, and passing those through put `\&#34;` and `&amp;amp;` on
-// the page where `"` and `&` were meant.
-func (r *ConfluenceImageRenderer) imageTitle(n *ast.Image) string {
-	if ctransformer.HasPlainTitle(n) {
-		return string(n.Title)
-	}
-
-	return r.plainText(n.Title)
-}
-
-// imageAlt is the alt text as its text, read the same way as the title.
+// imageAlt is the alt text as its text, ready to be escaped once by the
+// template, read the way the title's Value is: written as Markdown it still
+// carries its backslash escapes and entity references, and passing those
+// through would put `\&#34;` and `&amp;amp;` on the page where `"` and `&` are
+// meant.
 func (r *ConfluenceImageRenderer) imageAlt(n *ast.Image, source []byte) string {
 	var buf bytes.Buffer
 	r.writeAltText(&buf, n, source)
@@ -305,41 +344,24 @@ func (r *ConfluenceImageRenderer) imageAlt(n *ast.Image, source []byte) string {
 // &amp;amp; on the page.
 func (r *ConfluenceImageRenderer) writeAltText(buf *bytes.Buffer, n ast.Node, source []byte) {
 	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
-		if s, ok := c.(*ast.String); ok {
+		switch t := c.(type) {
+		case *ctransformer.String:
 			// The <img> transformer hands the alt text over as a plain String,
 			// and only the IsCode branch existed, so every alt written as an
 			// HTML attribute was silently dropped while the Markdown spelling
 			// kept its own. It is already the text: the HTML parser decoded it.
-			buf.Write(s.Value)
-		} else if t, ok := c.(*ast.Text); ok {
-			// Raw text is a code span's, where a backslash is a backslash.
-			// Anything else is Markdown, read the way goldmark reads it.
-			if t.IsRaw() {
-				buf.Write(t.Value(source))
-			} else {
-				buf.WriteString(r.plainText(t.Value(source)))
-			}
-		} else {
+			buf.Write(t.Value)
+		case *ast.CodeSpan:
+			// A code span's text, where a backslash is a backslash.
+			buf.WriteString(t.Value.Value(source))
+		case *ast.Text:
+			// Markdown, read the way goldmark reads it -- backslash escapes
+			// dropped, entity and numeric references resolved -- as text
+			// rather than HTML. Borrowing goldmark's decoder keeps the edge
+			// cases its own: "\&amp;" is the five characters "&amp;", not "&".
+			_, _ = ctransformer.DecodeMarkdownTo(buf, t.Value.Bytes(source))
+		default:
 			r.writeAltText(buf, c, source)
 		}
 	}
-}
-
-// plainText reads Markdown text the way goldmark's own HTML renderer does --
-// backslash escapes dropped, entity and numeric references resolved -- and
-// returns the text itself rather than HTML. Borrowing goldmark's writer keeps
-// the edge cases its own: "\&amp;" is the five characters "&amp;", not "&".
-// The writer's output is HTML with only &, <, > and " escaped, which is
-// exactly what html.UnescapeString undoes.
-func (r *ConfluenceImageRenderer) plainText(markdown []byte) string {
-	if len(markdown) == 0 {
-		return ""
-	}
-
-	var buf bytes.Buffer
-	w := bufio.NewWriter(&buf)
-	r.Writer.Write(w, markdown)
-	_ = w.Flush()
-
-	return stdhtml.UnescapeString(buf.String())
 }
