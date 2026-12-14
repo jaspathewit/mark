@@ -1089,3 +1089,19 @@ func TestUploadAttachmentsKeepsWhatThePageHolds(t *testing.T) {
 	assert.Equal(t, first[0].Link, second[0].Link)
 	assert.Equal(t, posts, server.CountRequests("POST", "/child/attachment"), "the unchanged file was sent again")
 }
+
+// TestMathMacroAppIsCheckedBeforeAnythingIsPublished covers the public API for
+// the macro output: an app that is not "<app-id>/<environment-id>" is refused
+// before a page is touched rather than at the first formula.
+func TestMathMacroAppIsCheckedBeforeAnythingIsPublished(t *testing.T) {
+	config := mermaidFixture(t)
+	config.Rendering.Features = []string{"math"}
+	config.Rendering.MathMacroApp = "app-id"
+
+	err := Run(t.Context(), config)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "MathMacroApp")
+
+	config.Rendering.MathMacroApp = "app-id/env-id"
+	require.NoError(t, Run(t.Context(), config))
+}
