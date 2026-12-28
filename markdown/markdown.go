@@ -654,6 +654,7 @@ func (c *ConfluenceExtension) ParserOptions(cfg *parser.Config) []parser.Option 
 	))
 
 	opts = append(opts, featureParserOptions(c.Options.Features, cfg)...)
+	opts = append(opts, mathMacroParserOptions(c.Options)...)
 
 	opts = append(opts,
 		// Close the void elements, quote the attributes, escape the bare "&"s and

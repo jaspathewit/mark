@@ -409,3 +409,24 @@ func TestImageAlignAcceptsWhatItDocuments(t *testing.T) {
 		})
 	}
 }
+
+// TestMathMacroAppIsChecked covers the one setting the macros are keyed by: an
+// app that is not "<app-id>/<environment-id>" would put a macro on the page
+// that Confluence has no app for, so it is refused, and none at all is the
+// images.
+func TestMathMacroAppIsChecked(t *testing.T) {
+	cmd := &cli.Command{Flags: publishFlags(newConfigFile(new(string)))}
+	_, err := checkPublishFlags(mustParseArgs(t, cmd, "mark", "--math-macro-app", "app-id"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--math-macro-app")
+
+	for _, args := range [][]string{
+		{"mark", "--math-macro-app", "app-id/env-id"},
+		{"mark", "--math-macro-app", " app-id/env-id "},
+		{"mark"},
+	} {
+		cmd = &cli.Command{Flags: publishFlags(newConfigFile(new(string)))}
+		_, err = checkPublishFlags(mustParseArgs(t, cmd, args...))
+		assert.NoError(t, err, args)
+	}
+}

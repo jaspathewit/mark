@@ -299,6 +299,12 @@ func publishFlags(config *configFile) []cli.Flag {
 			Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_MATH_SCALE"), config.value("math-scale")),
 		},
 		&cli.StringFlag{
+			Name:    "math-macro-app",
+			Value:   "",
+			Usage:   "publish formulas as the macros of the LaTeX Math app installed as \"<app-id>/<environment-id>\" (the part of the macro's extension-key in front of \"/static/\", copied from the storage format of a page holding one), which typesets them in the reader's browser: the block macro for a display formula and the inline one for a formula in a sentence, at the top level of a page or in a list, a quote or an admonition, and an inline one in a table cell too. A formula in emphasis, a link or a heading is published as an image, as --math-output says.",
+			Sources: cli.NewValueSourceChain(cli.EnvVar("MARK_MATH_MACRO_APP"), config.value("math-macro-app")),
+		},
+		&cli.StringFlag{
 			Name:      "include-path",
 			Value:     "",
 			Usage:     "Path for shared includes, used as a fallback if the include doesn't exist in the current directory.",
@@ -822,6 +828,12 @@ func checkPublishFlags(context context.Context, command *cli.Command) (context.C
 
 	if err := d2.ValidateLayout(command.String("d2-layout")); err != nil {
 		return context, fmt.Errorf("invalid value for --d2-layout: %w", err)
+	}
+
+	if app := strings.TrimSpace(command.String("math-macro-app")); app != "" {
+		if err := rendercheck.MathMacroApp(app); err != nil {
+			return context, fmt.Errorf("invalid value for --math-macro-app: %w", err)
+		}
 	}
 
 	// A scale of zero renders nothing and a negative one renders nonsense, and

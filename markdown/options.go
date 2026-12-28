@@ -51,6 +51,11 @@ type Options struct {
 	// and is ignored for SVG.
 	MathOutput imageformat.Format
 	MathScale  float64
+	// MathMacroApp, when not empty, publishes formulas as the macros of the
+	// LaTeX Math app installed as "<app-id>/<environment-id>" rather than as
+	// images, which are then what a formula the macros cannot carry is
+	// published as.
+	MathMacroApp string
 
 	// Features names the optional features switched on; see --features.
 	Features []string
@@ -132,6 +137,7 @@ func (o Options) mathConfig() crenderer.MathConfig {
 		Browser:       o.Browser,
 		Output:        o.MathOutput,
 		Scale:         o.MathScale,
+		MacroApp:      o.MathMacroApp,
 		ImageMaxWidth: o.ImageMaxWidth,
 	}
 }

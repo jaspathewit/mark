@@ -492,6 +492,11 @@ type RenderingConfig struct {
 	D2Layout       string // the engine every diagram is laid out with; see d2.Options.Layout
 	MathOutput     imageformat.Format
 	MathScale      float64
+	// MathMacroApp, when not empty, publishes formulas as the macros of the
+	// LaTeX Math app installed as "<app-id>/<environment-id>", which typesets
+	// them in the reader's browser, and nothing is uploaded for them. A
+	// formula the macros cannot carry is still published as MathOutput.
+	MathMacroApp string
 	// Features is the optional features to compile with, each a name from
 	// markdown.KnownFeatures. Nil or empty is none of them, as is "none" on
 	// its own; it is not the command line's default, which is
@@ -715,6 +720,12 @@ func (r RenderingConfig) validate() error {
 
 	if err := d2.ValidateLayout(r.D2Layout); err != nil {
 		return fmt.Errorf("invalid D2Layout: %w", err)
+	}
+
+	if r.MathMacroApp != "" {
+		if err := rendercheck.MathMacroApp(r.MathMacroApp); err != nil {
+			return fmt.Errorf("invalid MathMacroApp: %w", err)
+		}
 	}
 
 	if err := r.AttachmentRoot.Validate(); err != nil {
@@ -3535,6 +3546,7 @@ func (c RenderingConfig) markdownOptions(res *resources) markdown.Options {
 		D2Layout:         c.D2Layout,
 		MathOutput:       c.MathOutput,
 		MathScale:        c.MathScale,
+		MathMacroApp:     c.MathMacroApp,
 		StripLinebreaks:  c.StripLinebreaks,
 		Features:         c.Features,
 		AttachReferenced: c.AttachReferenced,
