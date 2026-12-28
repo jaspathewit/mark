@@ -29,11 +29,22 @@ import (
 //
 // while /api/v2/pages answers perfectly well. That is issue #917.
 //
+// Atlassian has since removed v1's content and space endpoints from Cloud
+// altogether, sites included.
+//
 // Rather than try v1 and fall back on a refusal, the choice is made once from
-// the base URL: through the gateway, the page calls go to v2 and nowhere else.
-// Every other deployment keeps v1 exactly as it was -- v1 answers in one
-// request what v2 needs several for -- and a classic token through the gateway
-// is entitled to v2 as well, so nothing is lost by not asking v1 there.
+// the base URL: through the gateway or on a Cloud site, the page calls go to v2
+// and nowhere else. Server and Data Center, which have no v2, keep v1.
+
+// usesV2 reports whether the page calls for baseURL go to v2.
+func usesV2(baseURL string) bool {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+
+	return isGatewayURL(baseURL) || IsCloudHost(parsed.Hostname())
+}
 
 // isGatewayURL reports whether baseURL points at the api.atlassian.com gateway
 // (https://api.atlassian.com/ex/confluence/<cloudId>), which is the only route
@@ -817,4 +828,53 @@ func (api *API) getPageLabelsV2(ctx context.Context, page *PageInfo, prefix stri
 	}
 
 	return &LabelInfo{Labels: labels, Size: len(labels)}, nil
+}
+
+// getInlineCommentsV2 reads root threads. Replies share their parent's marker.
+// Keep resolved threads too, as on v1, so a page edit preserves their anchors.
+func (api *API) getInlineCommentsV2(ctx context.Context, pageID string) (*InlineComments, error) {
+	type inlineCommentV2 struct {
+		Properties struct {
+			MarkerRef         string `json:"inlineMarkerRef"`
+			OriginalSelection string `json:"inlineOriginalSelection"`
+		} `json:"properties"`
+	}
+
+	collection, err := api.collectionOfV2(ctx, pageID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to read inline comments of page %s: %w", pageID, err)
+	}
+
+	// Treat a 404 as an error. Publishing with an empty listing would erase
+	// the markers on a page whose comments the token cannot read.
+	all := &InlineComments{}
+	var markerErr error
+	err = walkV2(
+		ctx, api, []string{collection, pageID, "inline-comments"},
+		url.Values{"limit": {"100"}, "status": {"current"}}, "read inline comments of page "+pageID, false,
+		func(c inlineCommentV2) bool {
+			if c.Properties.MarkerRef == "" {
+				markerErr = fmt.Errorf("inline comment on page %s has no marker reference", pageID)
+				return true
+			}
+			all.Results = append(all.Results, InlineCommentResult{
+				Extensions: InlineCommentExtensions{
+					Location: "inline",
+					InlineProperties: InlineCommentProperties{
+						MarkerRef:         c.Properties.MarkerRef,
+						OriginalSelection: c.Properties.OriginalSelection,
+					},
+				},
+			})
+			return false
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if markerErr != nil {
+		return nil, markerErr
+	}
+
+	return all, nil
 }

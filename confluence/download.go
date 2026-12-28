@@ -46,7 +46,7 @@ func (api *API) ContentProperties(ctx context.Context, contentID string) ([]Prop
 // its context path changes the host it is joined to: the credentials go
 // wherever the download does.
 func (api *API) AttachmentURL(pageID string, info AttachmentInfo) (string, error) {
-	if api.gateway && info.ID != "" {
+	if isGatewayURL(api.baseURL) && info.ID != "" {
 		return strings.TrimSuffix(api.baseURL, "/") + "/rest/api/content/" + url.PathEscape(pageID) +
 			"/child/attachment/" + url.PathEscape(info.ID) + "/download", nil
 	}
