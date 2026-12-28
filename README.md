@@ -385,7 +385,9 @@ base-url = "https://api.atlassian.com/ex/confluence/<cloud-id>"
 The gateway checks the token's scopes against the endpoint being called, and
 the older v1 endpoints check content scopes a scoped token is not usually
 minted with. Through the gateway mark therefore reads, creates and updates
-pages with the v2 API, which needs:
+pages with the v2 API. It does the same on a Cloud site URL
+(`*.atlassian.net`), where Confluence has removed the v1 endpoints for these.
+With a scoped token, the v2 API needs:
 
 | scope | what it is for |
 | --- | --- |

@@ -68,9 +68,8 @@ type API struct {
 	// restrictionUserCloud relies on when the profile does not repeat it.
 	username string
 
-	// gateway is set when the base URL is the api.atlassian.com gateway, the
-	// route a scoped API token takes. The page calls go to v2 there, since a
-	// scoped token is not entitled to v1; see v2pages.go.
+	// gateway is set when the page calls have to go to v2: through the
+	// api.atlassian.com gateway, and on a Cloud site, which has removed v1's.
 	gateway bool
 
 	// siteBase is the site's own URL as v2 reports it in _links.base, learned
@@ -696,7 +695,7 @@ func NewAPI(baseURL string, opts Options) *API {
 		site:          newClient(baseURL, httpClient, username, password, "site:"),
 		baseURL:       baseURL,
 		username:      username,
-		gateway:       isGatewayURL(baseURL),
+		gateway:       usesV2(baseURL),
 		pageCache:     make(map[string]*PageInfo),
 		pageCacheByID: make(map[string]*PageInfo),
 
